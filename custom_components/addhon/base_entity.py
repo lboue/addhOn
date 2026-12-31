@@ -8,12 +8,13 @@ import logging
 from collections.abc import Mapping
 
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceEntryType
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceEntryType
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import ACCOUNT_DEVICE_SUFFIX, DOMAIN
 from .debug_utils import debug_key_sample, redact_id
+from .ip_address import normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -167,13 +168,18 @@ class HonBaseEntity(CoordinatorEntity):
             from .laundry_centre import unit_device_info
 
             return unit_device_info(self._appliance_id, self._unit, data)
-        return DeviceInfo(
+        info = DeviceInfo(
             identifiers={(DOMAIN, self._appliance_id)},
             name=data.get("name", "Haier Appliance"),
             manufacturer="Haier",
             model=data.get("model", "Unknown"),
             sw_version=None,
         )
+        # Shown on the device card, and what DHCP discovery matches to find the IP.
+        # The unit devices of a Laundry Centre go without: a MAC names ONE device.
+        if mac := normalize_mac(data.get("mac")):
+            info["connections"] = {(CONNECTION_NETWORK_MAC, mac)}
+        return info
 
     @property
     def available(self) -> bool:

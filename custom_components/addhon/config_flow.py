@@ -37,6 +37,7 @@ from .error_codes import (
     error_detail,
 )
 from .hon_client import HonClient, _requires_reauth
+from .ip_address import async_store_ip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -233,6 +234,15 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # NB: no @callback here so as not to depend on homeassistant.core.callback
         # (not required for correctness; the test harness does not provide it).
         return OptionsFlowHandler()
+
+    async def async_step_dhcp(self, discovery_info: Any) -> FlowResult:
+        """Take the IP of an appliance that is already set up; never add an account.
+
+        The manifest asks only for `registered_devices`, so Home Assistant starts this
+        step only for a MAC one of our devices declares.
+        """
+        async_store_ip(self.hass, discovery_info.macaddress, discovery_info.ip)
+        return self.async_abort(reason="already_configured")
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None

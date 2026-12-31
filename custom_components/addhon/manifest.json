@@ -5,6 +5,11 @@
     "@tis24dev"
   ],
   "config_flow": true,
+  "dhcp": [
+    {
+      "registered_devices": true
+    }
+  ],
   "documentation": "https://github.com/tis24dev/addhOn",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/tis24dev/addhOn/issues",

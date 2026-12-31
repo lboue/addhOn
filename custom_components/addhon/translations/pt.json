@@ -504,6 +504,9 @@
       "appliances_discovered": {
         "name": "Eletrodomésticos descobertos"
       },
+      "ip_address": {
+        "name": "Endereço IP"
+      },
       "last_refresh": {
         "name": "Última atualização"
       },

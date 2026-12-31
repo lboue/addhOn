@@ -143,6 +143,7 @@ from .hon_commands import (
     param_range,
     param_values,
 )
+from .ip_address import SIGNAL_IP_ADDRESS, normalize_mac, stored_ip, valid_ip
 from .program_labels import for_coordinator, lc_label_target
 from .program_options import cycle_option_raw
 from .ref_programs import model_zones as _model_zones, my_zone_code_for_value, my_zone_codes
@@ -1686,6 +1687,10 @@ async def async_setup_entry(
                         )
                     )
                     created.append(key)
+        # Any type: the address is found from the MAC, not read from the appliance.
+        if mac := normalize_mac(data.get("mac")):
+            entities.append(HonIpAddressSensor(coordinator, appliance_id, mac))
+            created.append(HonIpAddressSensor.KEY)
         _LOGGER.debug(
             "Sensor debug: '%s' (type=%s, id=%s) -> %d/%d sensors %s",
             data.get("name", "Haier"),
@@ -2380,6 +2385,48 @@ class HonHeatPumpEnergySensor(HonBaseEntity, SensorEntity, RestoreEntity):
         if any(total is None for total in totals):
             return None
         return sum(totals)
+
+
+class HonIpAddressSensor(HonBaseEntity, SensorEntity, RestoreEntity):
+    """Local IP address of the appliance, found by DHCP discovery from its MAC.
+
+    Unknown until Home Assistant sees the appliance on the network. The last address
+    is restored at startup and stands until discovery reports one.
+    """
+
+    KEY = "ip_address"
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:ip-network"
+    _attr_translation_key = KEY
+
+    def __init__(self, coordinator, appliance_id: str, mac: str) -> None:
+        super().__init__(coordinator, appliance_id)
+        self._mac = mac
+        self._restored: str | None = None
+        self._attr_unique_id = f"{appliance_id}_{self.KEY}"
+
+    @property
+    def available(self) -> bool:
+        # The address comes from the network, not the cloud: no connectivity gate.
+        return self._present
+
+    @property
+    def native_value(self) -> str | None:
+        return stored_ip(self.hass, self._mac) or self._restored
+
+    async def async_added_to_hass(self) -> None:
+        from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, SIGNAL_IP_ADDRESS, self.async_write_ha_state
+            )
+        )
+        last = await self.async_get_last_state()
+        # "unknown" / "unavailable" are not addresses either.
+        self._restored = valid_ip(last.state) if last is not None else None
 
 
 class HonDebugStatusSensor(HonAccountEntity, SensorEntity):

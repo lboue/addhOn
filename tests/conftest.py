@@ -139,6 +139,32 @@ def _install_shared_entity_stubs() -> None:
     )
 
 
+def _install_ip_address_stubs() -> None:
+    """The MAC connection type and the dispatcher, both used by the IP address sensor."""
+    helpers = sys.modules["homeassistant.helpers"]
+    dr = helpers.device_registry
+    dr.CONNECTION_NETWORK_MAC = getattr(dr, "CONNECTION_NETWORK_MAC", "mac")
+
+    dispatcher = _ensure_module("homeassistant.helpers.dispatcher")
+    helpers.dispatcher = dispatcher
+
+    def async_dispatcher_connect(hass, signal, target):
+        targets = hass.data.setdefault("dispatcher", {}).setdefault(signal, [])
+        targets.append(target)
+        return lambda: targets.remove(target)
+
+    def async_dispatcher_send(hass, signal, *args) -> None:
+        for target in list(hass.data.get("dispatcher", {}).get(signal, [])):
+            target(*args)
+
+    dispatcher.async_dispatcher_connect = getattr(
+        dispatcher, "async_dispatcher_connect", async_dispatcher_connect
+    )
+    dispatcher.async_dispatcher_send = getattr(
+        dispatcher, "async_dispatcher_send", async_dispatcher_send
+    )
+
+
 def _install_entity_platform_stubs() -> None:
     """Shared entity-platform stubs: `binary_sensor`, `date`, `fan`, `light`,
     `number`, `select`, `sensor`, `switch` and `time`.
@@ -684,6 +710,7 @@ _install_shared_entity_stubs()
 _install_entity_platform_stubs()
 _install_percentage_util_stub()
 _install_restore_state_stub()
+_install_ip_address_stubs()
 _install_selector_stubs()
 _install_service_helper_stubs()
 _ensure_yarl()

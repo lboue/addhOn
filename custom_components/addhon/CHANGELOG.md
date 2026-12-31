@@ -11,6 +11,9 @@ the notes were generated automatically carry a link to their diff instead of a s
 
 **Changes**
 
+- **Each appliance now shows its MAC address on the device card, and its IP address in a
+  new diagnostic sensor.** hOn does not report the IP: Home Assistant finds it on the local
+  network from the MAC, so the sensor stays unknown when it cannot see the appliance there.
 - **Washers, washer-dryers, dryers and dishwashers read their statistics from the endpoint
   the official app uses** (#138): `/commands/v2/statistics` is tried first and, when it
   fails or answers nothing, the previous `/commands/v1/statistics` answers instead until

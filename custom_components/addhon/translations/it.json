@@ -541,6 +541,9 @@
       "appliances_discovered": {
         "name": "Dispositivi rilevati"
       },
+      "ip_address": {
+        "name": "Indirizzo IP"
+      },
       "last_refresh": {
         "name": "Ultimo aggiornamento"
       },

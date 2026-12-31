@@ -541,6 +541,9 @@
       "appliances_discovered": {
         "name": "Appareils découverts"
       },
+      "ip_address": {
+        "name": "Adresse IP"
+      },
       "last_refresh": {
         "name": "Dernière actualisation"
       },
