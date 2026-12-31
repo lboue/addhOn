@@ -1143,6 +1143,7 @@ class AccountDeviceDiagnosticsTest(unittest.TestCase):
                 "platforms",
                 "last_poll",
                 "last_fetch",
+                "unconnected_appliances",
                 "command_catalog",
                 "appliances",
             ],
@@ -2731,8 +2732,14 @@ class LastFetchDiagnosticsTest(unittest.TestCase):
         # `last_poll` must fall over this one without being told it exists.
         result = self._dump(_FetchClient({"outcome": "ok", "count": 0}))
         self.assertEqual(
-            ["last_poll", "last_fetch", "command_catalog", "appliances"],
-            list(result)[-4:],
+            [
+                "last_poll",
+                "last_fetch",
+                "unconnected_appliances",
+                "command_catalog",
+                "appliances",
+            ],
+            list(result)[-5:],
         )
         # And it did not take over the first key, which `generated_at` owns.
         self.assertEqual("generated_at", next(iter(result)))
@@ -5815,7 +5822,23 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
             # 635 with the stain type select and the anti-crease status switch (#138):
             # two rows, three names each (the parameter, its startProgram. read, the
             # write) on WM and on WD.
-            635,
+            # 641 with the dryer's anti-crease and Best Ironing switches (#142): two
+            # rows, three names each, on TD.
+            # 647 with the dryer's two drying-time selects (#142): `dryTime` and
+            # `dryTimeMM`, three names each, on TD.
+            # 648 with the air conditioner's power sensor (#147): one read name,
+            # `acInput`, on AC.
+            # 650 with the oven's probe 1 target sensor and connection binary: one
+            # read name each, `tempSelEmployedProbe1` and
+            # `connectionStatusEmployedProbe1`, on OV.
+            # 654 with the washing programme's two detergent doses, read off the
+            # catalogue: one read name each, `liquidDetergentDose` and
+            # `powderDetergentDose`, on WM and on WD.
+            # 655 with the dryer's water tank full binary: one read name, `message`,
+            # on TD.
+            # 664 with the wine cellar's programme select, one row per zone: the
+            # zone's programme code read, and its code and temperature written, on WC.
+            664,
             seen,
             f"the sweep changed to {seen} names; re-measure and update this number "
             f"deliberately, naming what joined or left it",
@@ -5829,7 +5852,8 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
                 "AC": {"binary_sensor", "climate", "select", "sensor", "switch"},
                 "WD": {"binary_sensor", "button", "number", "select", "sensor", "switch"},
                 "AP": {"binary_sensor", "fan", "number", "select", "sensor", "switch"},
-                "WC": {"binary_sensor", "number", "sensor", "switch"},
+                # `select` joined with the wine cellar's programme select per zone.
+                "WC": {"binary_sensor", "number", "select", "sensor", "switch"},
                 "OV": {"binary_sensor", "number", "sensor"},
                 # The hood gained its fan, light/timer switches and delay number
                 # in 5.18.0 (#83); before that it was read-only like the oven.
@@ -8939,6 +8963,13 @@ class ProgramOptionMatrixTest(unittest.TestCase):
         # Only the parameters that really declare sentinels are in the map.
         self.assertNotIn("spinSpeed", drops)
 
+    def test_the_drops_follow_the_appliance_type(self) -> None:
+        # Issue #150: the washer-dryer's dry level keeps "0" as a choice, wash-only, so a
+        # WD whose programme offers ["0", "1"] has a control and must read as settable.
+        self.assertNotIn("0", diagnostics._option_drops("WD")["dryLevel"])
+        self.assertIn("0", diagnostics._option_drops("WM")["dryLevel"])
+        self.assertIn("0", diagnostics._option_drops("TD")["dryLevel"])
+
     def test_the_drops_import_names_home_assistant_lets_through(self) -> None:
         # Issue #115 (phroc's debug log, 2026-10-03): HA flags every importlib.import_module
         # on the event loop whose FIRST argument is not already in sys.modules
@@ -9238,6 +9269,16 @@ class ApplianceOptionsTest(unittest.TestCase):
         self.assertLess(keys.index("model_attributes"), keys.index("appliance_options"))
         self.assertLess(keys.index("appliance_options"), keys.index("attributes"))
         self.assertLess(keys.index("appliance_options"), keys.index("commands"))
+
+    def test_the_pushed_option_slots_follow_the_map(self):
+        # Beside the map they are checked against; None for a double without the
+        # engine property, never a fabricated {}.
+        block = _option_block(app_type="AC")
+        keys = list(block)
+        self.assertEqual(
+            "pushed_option_slots", keys[keys.index("appliance_options") + 1]
+        )
+        self.assertIsNone(block["pushed_option_slots"])
 
     def test_the_name_does_not_collide_with_the_entry_options(self):
         # `entry.options` is the config-entry toggles and has nothing to do with this.
@@ -10934,6 +10975,28 @@ class CycleLogSectionTest(unittest.TestCase):
         self.assertNotIn("executed_at", not_executed)
         self.assertNotIn("AA:BB:CC", json.dumps(section))
 
+    def test_a_follow_up_from_the_push_is_rendered_with_its_source(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        log = app.cycle_log
+        log.command(name="pauseProgram", programme=None, sent="2026-10-16T12:25:01.000Z",
+                    outcome="accepted")
+        log.shadow("mqtt", [ShadowRow("pause", "1", "1", False, "0")],
+                   cloud_at="2026-10-16T12:25:03.1Z", event_id="31")
+        section = self._block(app)["cycle_log"]
+        [executed] = [
+            e for e in section["events"]
+            if e["kind"] == "command" and e["outcome"] == "executed"
+        ]
+        self.assertEqual(
+            {"name": "pauseProgram", "sent": "2026-10-16T12:25:01+00:00",
+             "outcome": "executed", "executed_at": "2026-10-16T12:25:03.100000+00:00",
+             "delay_s": 2, "by": "push"},
+            {k: executed[k] for k in ("name", "sent", "outcome", "executed_at", "delay_s",
+                                      "by")},
+        )
+
     def test_the_estimated_duration_of_a_start_is_rendered(self) -> None:
         app = self._washer()
         app.cycle_log.command(name="startProgram", programme="HQD_COTTONS",
@@ -11559,6 +11622,178 @@ class CommandPayloadSectionTest(unittest.TestCase):
         block = self._block({f"k{i:04d}": "unparsed" for i in range(cap + 3)})
         self.assertEqual(cap, len(block["command_payload"]))
         self.assertTrue(block["command_payload_truncated"])
+
+
+
+def _session_constant(name: str):
+    """A module-level str constant of client/session.py, parsed and never imported."""
+    source = (
+        REPO_ROOT / "custom_components" / "addhon" / "client" / "session.py"
+    ).read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            if name in {t.id for t in node.targets if isinstance(t, ast.Name)}:
+                return node.value.value
+    return None
+
+
+class _UnconnectedClient(_FetchClient):
+    """A client double carrying the #149 records and a probe."""
+
+    def __init__(self, hass, records, probe_result=None, probe_raises=False) -> None:
+        super().__init__({"outcome": "ok", "count": 1})
+        self._hass = hass
+        self.setup_unconnected = records
+        self._probe_result = probe_result
+        self._probe_raises = probe_raises
+        self.probe_calls = 0
+
+    def probe_wine_cellar_sync(self):
+        self.probe_calls += 1
+        if not self._hass.in_executor_job:
+            raise AssertionError("cellar probe ran outside the executor")
+        if self._probe_raises:
+            raise TimeoutError("watchdog")
+        return self._probe_result
+
+
+class UnconnectedAppliancesDiagnosticsTest(unittest.TestCase):
+    """Issue #149: the `unconnected_appliances` block and its wine-cellar probe."""
+
+    VWC = {
+        "reason": "virtual_wine_cellar",
+        "applianceTypeName": "WC",
+        "modelName": "VWC 20",
+        "series": "virtualWineCellar",
+        "applianceStatus": 1,
+        "serialNumber": "3400477820460000",
+        "keys": ["applianceTypeName", "macAddress", "modelName", "nick name!"],
+        "attribute_keys": ["seriesVersion"],
+    }
+
+    PROBE = {
+        "state": "recorded",
+        "wines": {
+            "outcome": "ok",
+            "status": 200,
+            "shape": {
+                "type": "object",
+                "keys": {
+                    "payload": {
+                        "type": "object",
+                        "keys": {
+                            "wines": {
+                                "type": "list",
+                                "len": 2,
+                                "item": {
+                                    "type": "object",
+                                    "keys": {"name": "str", "quantity": "int"},
+                                },
+                            }
+                        },
+                    },
+                    "Chateau Margaux 2010": "str",
+                    "Merlot": "str",
+                },
+                "other_keys": 3,
+                "other_types": {"str": 2, "object": 1, "SECRET": 4},
+            },
+            "wines_path": "payload.wines",
+            "wines_count": 2,
+            "first_wine": {"quantity": 3, "price": "str", "zone": 1},
+        },
+        "bottles_count": {
+            "outcome": "ok",
+            "status": 200,
+            "shape": {
+                "type": "object",
+                "keys": {"payload": {"type": "object", "keys": {
+                    "total": {"type": "int", "value": 5}}}},
+            },
+        },
+    }
+
+    def _block(self, records, **kw):
+        hass = _CatalogHass()
+        client = _UnconnectedClient(hass, records, **kw)
+        hass.data[DOMAIN]["e1"]["client"] = client
+        dump = _run(diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry()))
+        return dump["unconnected_appliances"], client
+
+    def test_drift_guards_against_the_session(self) -> None:
+        self.assertEqual(
+            _session_constant("VIRTUAL_WINE_CELLAR_SERIAL"),
+            diagnostics._VIRTUAL_WINE_CELLAR_SERIAL,
+        )
+        self.assertTrue(
+            diagnostics._UNCONNECTED_REASONS <= set(diagnostics._FETCH_SKIP_REASONS)
+        )
+
+    def test_vwc_row_and_probe_are_rebuilt_and_bounded(self) -> None:
+        block, client = self._block([dict(self.VWC)], probe_result=self.PROBE)
+        self.assertEqual("recorded", block["state"])
+        (row,) = block["entries"]
+        self.assertEqual("virtual_wine_cellar", row["reason"])
+        self.assertEqual("VWC 20", row["modelName"])
+        self.assertEqual("3400477820460000", row["serialNumber"])
+        self.assertNotIn("nick name!", row["keys"])
+        probe = block["cellar_probe"]
+        self.assertEqual(1, client.probe_calls)
+        self.assertEqual("recorded", probe["state"])
+        wines = probe["wines"]
+        self.assertEqual(2, wines["wines_count"])
+        self.assertEqual({"quantity": 3, "price": "str", "zone": 1}, wines["first_wine"])
+        self.assertNotIn("Chateau Margaux 2010", json.dumps(block))
+        self.assertNotIn("Merlot", json.dumps(block))
+        self.assertNotIn("SECRET", json.dumps(block))
+        self.assertEqual({"object": 1, "str": 2}, wines["shape"]["other_types"])
+        self.assertEqual(
+            {"type": "int", "value": 5},
+            probe["bottles_count"]["shape"]["keys"]["payload"]["keys"]["total"],
+        )
+
+    def test_a_foreign_serial_and_foreign_tokens_do_not_pass(self) -> None:
+        record = {
+            **self.VWC,
+            "serialNumber": "SN-PRIVATE",
+            "modelName": "AA:BB:CC:DD:EE:FF",
+        }
+        probe = {
+            "state": "recorded",
+            "wines": {"outcome": "SECRET", "status": 99999, "code": "free text",
+                      "wines_path": "payload.secret", "shape": "SECRET"},
+            "bottles_count": "not a mapping",
+        }
+        block, _ = self._block([record], probe_result=probe)
+        text = json.dumps(block)
+        self.assertNotIn("SN-PRIVATE", text)
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", text)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("free text", text)
+        wines = block["cellar_probe"]["wines"]
+        self.assertEqual("other", wines["outcome"])
+        self.assertIsNone(wines["status"])
+        self.assertEqual("other", wines["wines_path"])
+
+    def test_no_vwc_no_probe(self) -> None:
+        record = {**self.VWC, "reason": "inventory_only", "applianceTypeName": "REF"}
+        record.pop("serialNumber")
+        block, client = self._block([record])
+        self.assertEqual(0, client.probe_calls)
+        self.assertIsNone(block["cellar_probe"])
+        self.assertEqual("inventory_only", block["entries"][0]["reason"])
+
+    def test_a_failing_probe_degrades(self) -> None:
+        block, _ = self._block([dict(self.VWC)], probe_raises=True)
+        self.assertEqual({"state": "unreadable"}, block["cellar_probe"])
+
+    def test_no_client(self) -> None:
+        hass = FakeHass(FakeCoordinator({}))
+        dump = _run(diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry()))
+        self.assertEqual(
+            {"state": "client_absent", "entries": [], "cellar_probe": None},
+            dump["unconnected_appliances"],
+        )
 
 
 if __name__ == "__main__":

@@ -25,12 +25,16 @@ decoupled from the engine, as the whole native layer is.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from . import device as _device
+from .air_to_water_reads import read_air_to_water
+from .cellar import json_shape, wine_list_summary
 from .command_catalog import (
     CommandCatalogFetch,
     CommandCatalogRequest,
@@ -40,7 +44,7 @@ from .command_catalog import (
 from .connection import HonConnection
 from .parse import APPLIANCE_LIST_PATH, parse_appliance_list, probe_appliance_list
 from .tokens import token_person_account_id
-from .values import API_URL
+from .values import API_URL, CONFIG_MICROSERVICE
 from ...debug_utils import redact_identity, safe_key_names, structure_only
 from ...error_codes import APPLIANCE_LIST_EMPTY, classify
 
@@ -188,6 +192,16 @@ def _note_command(
             )
     except Exception:  # noqa: BLE001 - diagnostics only
         _LOGGER.debug("Cycle log failed", exc_info=True)
+
+
+def _note_sent(appliance: Any, data: dict[str, Any]) -> None:
+    """Hand an accepted body to the appliance (`HonAppliance.note_sent_command`), which
+    keeps the last start for the AC's Eco switch. Never raises."""
+    try:
+        if callable(note := getattr(appliance, "note_sent_command", None)):
+            note(data)
+    except Exception:  # noqa: BLE001 - bookkeeping only, the send already succeeded
+        _LOGGER.debug("Sent command bookkeeping failed", exc_info=True)
 
 
 def _command_timestamp() -> str:
@@ -343,6 +357,15 @@ class HonApi:
     def auth(self) -> Any:
         """The connection's auth object."""
         return self._connection.auth
+
+    @property
+    def refresh_generation(self) -> int:
+        """The connection's token generation, for a rejection to name later."""
+        return self._connection.refresh_generation
+
+    async def refresh_after_rejection(self, gen_at_send: int) -> None:
+        """Refresh the tokens of generation `gen_at_send` after a server refused them."""
+        await self._connection.refresh_after_rejection(gen_at_send)
 
     def _person_account_id(self) -> str | None:
         """The account id OUR id_token claims, for `account_match`. Never emitted.
@@ -612,11 +635,43 @@ class HonApi:
         return payload if isinstance(payload, dict) else {}
 
     async def load_maintenance(self, appliance: Any) -> dict:
+        """`GET /commands/v1/maintenance-cycle` with the two parameters the hOn app
+        sends for every appliance, `macAddress` and `applianceType` (apk2 decomp.txt
+        @1346942-1346975; `apk2/analysis/issue138-beta3/21`), the type as the statistics
+        read sends it. Only `macAddress` went until v5.29.0.
+
+        For a laundry centre the app asks once per unit: `unit` is the `unitName` (WM
+        or TD) and `applianceType` carries that same name (@1385709-1385760). That is
+        deliberately not done here: the laundry centre is read-only and no entity of
+        its reads a cleaning counter, it would take two requests per appliance, and no
+        dump shows what the cloud answers to either form. To revisit with a dump."""
         url = f"{API_URL}/commands/v1/maintenance-cycle"
-        params = {"macAddress": appliance.mac_address}
+        # No `unit`: see above.
+        params = {"macAddress": appliance.mac_address, "applianceType": appliance.appliance_type}
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
+        return payload if isinstance(payload, dict) else {}
+
+    async def load_troubleshooting(self, params: dict[str, str]) -> dict[str, Any]:
+        """The cloud's help text for one appliance error, as the hOn app asks for it.
+
+        `configMicroservice.getTroubleShooting` (apk2 decomp.txt @3366780-3366818):
+        GET `troubleshooting` on the config microservice's versioned endpoint
+        (`microServices.endpoint()`, @502736-502771, i.e. `<API_URL>/config/v1`), with
+        the default `Content-Type` header only and `useAuth` true (@3366813): the
+        signed-in session, no api-key (the http service adds the configuration
+        api-key only when `useAuth` is false, @565303-565328). `params` are the eight
+        query parameters `appliance_errors.troubleshooting_params` builds.
+
+        Returns the response `payload` (the app reads `title` and `steps` from it,
+        @3184331-3184397), or {} when there is none. Errors propagate: the caller
+        decides that a failure means no text.
+        """
+        url = f"{API_URL}/{CONFIG_MICROSERVICE}/v1/troubleshooting"
+        async with self._connection.get(url, params=params) as response:
+            data = await response.json(content_type=None)
+        payload = data.get("payload") if isinstance(data, dict) else None
         return payload if isinstance(payload, dict) else {}
 
     async def load_aws_token(self) -> str:
@@ -694,6 +749,7 @@ class HonApi:
                 payload = json_data.get("payload") if isinstance(json_data, dict) else None
                 if isinstance(payload, dict) and payload.get("resultCode") == "0":
                     _note_command(appliance, data, "accepted")
+                    _note_sent(appliance, data)
                     return True
                 # The request payload (data) carries macAddress, transactionId (= MAC)
                 # and device.mobileId; the response may echo them too. Log only the
@@ -734,6 +790,62 @@ class HonApi:
             )
             raise
         return False
+
+    async def probe_wine_cellar(self, key: str) -> dict[str, Any]:
+        """Read the Virtual Wine Cellar inventory once, for a diagnostics dump (#149).
+
+        Two read-only GETs on the `cellar/v1` microservice the hOn app uses for its
+        bottle list (`transport/cellar.py` gives the endpoints and the evidence).
+        Only shape reductions are returned: the body, which holds the user's wines,
+        is dropped here. Never raises except on cancellation; each call reports its
+        own outcome so one refusal does not hide the other answer.
+        """
+        return {
+            "wines": await self._cellar_read(
+                f"{API_URL}/cellar/v1/{quote(key, safe='')}/wines", wines=True
+            ),
+            "bottles_count": await self._cellar_read(
+                f"{API_URL}/cellar/v1/wines/bottles-count", wines=False
+            ),
+        }
+
+    async def read_air_to_water(
+        self, appliance: Any, results: dict[str, dict[str, Any]]
+    ) -> None:
+        """The extra reads of an air-to-water heat pump, for a diagnostics file alone
+        (issue #158): `air_to_water_reads` says which and how."""
+        await read_air_to_water(self._connection, appliance, results)
+
+    async def _cellar_read(self, url: str, *, wines: bool) -> dict[str, Any]:
+        status: int | None = None
+        try:
+            async with self._connection.get(url) as response:
+                status = getattr(response, "status", None)
+                body = await response.json(content_type=None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - a dump must degrade, never raise
+            return {
+                "outcome": "error",
+                "status": status,
+                "code": getattr(classify(error), "label", None),
+            }
+        result: dict[str, Any] = {
+            # A refusal with a JSON body (a 401 or a 404 the connection passes through)
+            # is not a reading of the inventory; its shape is still kept.
+            "outcome": (
+                "unknown"
+                if type(status) is not int
+                else "ok" if 200 <= status < 300 else "http_error"
+            ),
+            "status": status,
+            # bottles-count is a count: its numbers are the answer. The wine list
+            # keeps types only; its numbers come from wine_list_summary alone.
+            "shape": json_shape(body, numbers=not wines),
+        }
+        if wines:
+            result.update(wine_list_summary(body))
+        return result
 
     async def close(self) -> None:
         await self._connection.close()

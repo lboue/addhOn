@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Sign in with your hOn account",
-        "description": "Enter your Haier hOn app credentials. Same email and password you use on the mobile app.\n\n⚠️ This integration is unofficial and uses the hOn API without authorization from Haier.",
+        "description": "Enter your Haier hOn app credentials. Same email and password you use on the mobile app.\n\nThis integration is unofficial and uses the hOn API without authorization from Haier.",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -145,6 +145,21 @@
     }
   },
   "entity": {
+    "event": {
+      "laundry_cycle": {
+        "name": "Cycle",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Program finished",
+              "care_started": "Care phase started",
+              "care_finished": "Care phase finished",
+              "cycle_ended": "Cycle ended"
+            }
+          }
+        }
+      }
+    },
     "sensor": {
       "state": {
         "name": "Status",
@@ -274,6 +289,9 @@
       "ac_total_energy": {
         "name": "Air conditioner total energy"
       },
+      "ac_power": {
+        "name": "Air conditioner power"
+      },
       "pm25": {
         "name": "PM2.5"
       },
@@ -298,6 +316,15 @@
       "water_hardness": {
         "name": "Water hardness"
       },
+      "eco_index": {
+        "name": "Eco index"
+      },
+      "water_efficiency": {
+        "name": "Water efficiency"
+      },
+      "water_saving": {
+        "name": "Water saving"
+      },
       "current_wash_cycle": {
         "name": "Current cycle"
       },
@@ -312,6 +339,12 @@
       },
       "softener_weight": {
         "name": "Softener dispensed"
+      },
+      "liquid_detergent_dose": {
+        "name": "Liquid detergent dose"
+      },
+      "powder_detergent_dose": {
+        "name": "Powder detergent dose"
       },
       "estimated_weight": {
         "name": "Estimated weight"
@@ -366,6 +399,9 @@
       },
       "probe_temp_2": {
         "name": "Probe 2 temperature"
+      },
+      "probe_target_temp_1": {
+        "name": "Probe 1 target temperature"
       },
       "salt_level": {
         "name": "Salt level",
@@ -483,6 +519,40 @@
       },
       "hot_water_available": {
         "name": "Available hot water"
+      },
+      "zone1_water_temp": {
+        "name": "Zone 1 water temperature"
+      },
+      "zone1_water_target": {
+        "name": "Zone 1 target water temperature"
+      },
+      "dhw_temp": {
+        "name": "Domestic hot water temperature"
+      },
+      "dhw_target_temp": {
+        "name": "Domestic hot water target temperature"
+      },
+      "air_to_water_mode": {
+        "name": "Selected mode",
+        "state": {
+          "auto": "Auto",
+          "cool": "Cooling",
+          "heat": "Heating",
+          "dhw": "Hot water",
+          "pool": "Pool",
+          "heat_pool": "Heating + pool",
+          "auto_dhw": "Auto + hot water",
+          "cool_dhw": "Cooling + hot water",
+          "heat_dhw": "Heating + hot water"
+        }
+      },
+      "air_to_water_operation": {
+        "name": "Current operation",
+        "state": {
+          "stopped": "Stopped",
+          "cool": "Cooling",
+          "heat": "Heating"
+        }
       },
       "heat_pump_mode": {
         "name": "Mode",
@@ -689,6 +759,24 @@
       "child_lock": {
         "name": "Child lock"
       },
+      "powered_on": {
+        "name": "Powered on"
+      },
+      "fast_dhw": {
+        "name": "Fast hot water"
+      },
+      "turbo_active": {
+        "name": "Turbo active"
+      },
+      "quiet_active": {
+        "name": "Quiet active"
+      },
+      "electric_heater_1": {
+        "name": "Electric heater 1"
+      },
+      "electric_heater_2": {
+        "name": "Electric heater 2"
+      },
       "compressor_heating": {
         "name": "Compressor heating"
       },
@@ -710,6 +798,9 @@
       "dry_clean_needed": {
         "name": "Condenser clean needed"
       },
+      "water_tank_full": {
+        "name": "Water tank full"
+      },
       "connectivity": {
         "name": "Connectivity"
       },
@@ -718,6 +809,9 @@
       },
       "preheat": {
         "name": "Preheating"
+      },
+      "probe_connected_1": {
+        "name": "Probe 1 connected"
       },
       "extra_dry": {
         "name": "Extra dry in use"
@@ -730,6 +824,9 @@
       },
       "eco_express": {
         "name": "Eco express in use"
+      },
+      "add_dish": {
+        "name": "Dishes can be added"
       },
       "keep_fresh": {
         "name": "Keep fresh"
@@ -920,13 +1017,16 @@
         "name": "Scheduled sterilization"
       },
       "sleep": {
-        "name": "Sleep mode"
+        "name": "Night mode"
       },
       "mute": {
-        "name": "Mute"
+        "name": "Silent mode"
       },
       "eco": {
-        "name": "Eco"
+        "name": "Key beep"
+      },
+      "eco_mode": {
+        "name": "ECO mode"
       },
       "rapid": {
         "name": "Rapid"
@@ -1023,6 +1123,9 @@
       },
       "anti_crease_time": {
         "name": "Anti-crease time"
+      },
+      "best_ironing": {
+        "name": "Best ironing"
       },
       "pause": {
         "name": "Pause"
@@ -1167,6 +1270,15 @@
           "fruit_and_veg": "Fruit and vegetables"
         }
       },
+      "wine_program": {
+        "name": "Program"
+      },
+      "wine_program_zone2": {
+        "name": "Zone 2 program"
+      },
+      "wine_program_zone3": {
+        "name": "Zone 3 program"
+      },
       "spin_speed": {
         "name": "Spin speed"
       },
@@ -1182,7 +1294,45 @@
           "hang_dry": "Hang dry",
           "smart_dry": "Smart dry",
           "wool_dry": "Wool dry",
-          "ready_to_wear": "Ready to wear"
+          "ready_to_wear": "Ready to wear",
+          "no_dry": "No drying"
+        }
+      },
+      "dry_time": {
+        "name": "Drying time",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
         }
       },
       "temp_level": {
@@ -1249,12 +1399,15 @@
       "fan_direction_vertical": {
         "name": "Vertical fan direction",
         "state": {
+          "1": "Ceiling",
           "position_2": "Position 2",
+          "3": "Carpet",
           "position_4": "Position 4",
-          "position_5": "Position 5",
+          "position_5": "Boost",
           "position_6": "Position 6",
           "position_7": "Position 7",
-          "swing": "Swing"
+          "swing": "Swing",
+          "9": "Surround"
         }
       },
       "fan_direction_horizontal": {
@@ -1377,6 +1530,9 @@
     "hpwh_boost_at_target": {
       "message": "Boost cannot start: the water is already at the set temperature."
     },
+    "hpwh_fahrenheit_unit": {
+      "message": "The temperature was not sent: this water heater is set to Fahrenheit, which is not supported yet. Set it to Celsius on its panel, or use the hOn app."
+    },
     "hpwh_set_temperature_operation_mode": {
       "message": "Set the mode with set_operation_mode, then the temperature."
     },
@@ -1395,11 +1551,20 @@
     "invalid_setpoint": {
       "message": "Value {value} is not allowed (allowed: {allowed})."
     },
+    "wine_temperature_no_program": {
+      "message": "No program of this zone accepts {value} °C (accepted: {allowed}). Nothing was sent."
+    },
     "program_not_found": {
       "message": "Program \"{program}\" was not found."
     },
     "program_not_supported": {
       "message": "Program \"{program}\" is not supported by this device."
+    },
+    "remote_control_off": {
+      "message": "Remote control is off on the appliance: turn it on from the appliance panel to start a program from Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "HVAC mode \"{mode}\" is not supported by this device."
     },
     "setpoint_cleared_modes": {
       "message": "The appliance was choosing this temperature, so the active modes were switched off. Set the temperature again."
@@ -1411,10 +1576,10 @@
       "message": "The purifier must be confirmed running to change this."
     },
     "refresh_after_command_failed": {
-      "message": "Refresh after the command failed."
+      "message": "Could not refresh the data after the command."
     },
     "refresh_after_command_failed_error": {
-      "message": "Refresh after the command failed: {error}"
+      "message": "Could not refresh the data after the command: {error}"
     },
     "swing_not_supported": {
       "message": "This device does not support vertical swing."
@@ -1460,6 +1625,17 @@
     }
   },
   "issues": {
+    "inventory_changed": {
+      "title": "The appliances of your hOn account have changed",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Reload the integration",
+            "description": "Since this integration was last loaded, the appliance list of your hOn account changed: {added} added, {removed} removed, {updated} with a new firmware or series.\n\nSubmit to reload the integration and pick up the change. Until then, appliances removed from the account are no longer read and show as unavailable. This notice also clears itself if the list goes back to how it was."
+          }
+        }
+      }
+    },
     "ref_program_select_replaced": {
       "title": "The fridge program dropdown has been replaced",
       "description": "Your fridge's single program dropdown (`select.…_ref_program`) was removed, because the appliance does not work that way: Super Cool, Super Freeze, Auto-set and Holiday are four independent settings and can run at the same time, and turning one off used to turn the other three off with it.\n\nThey are now four switches. The My Zone drawer has its own mode select, and each downloaded preset has a button that sends it.\n\n**Any automation or script that called `select.select_option` on the old entity needs updating.** It will not report an error: Home Assistant answers a call to an entity that no longer exists with a warning in the log and a successful service call, so the automation keeps running and does nothing.\n\nDismiss this notice once you have checked."

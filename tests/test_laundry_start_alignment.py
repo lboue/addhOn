@@ -399,8 +399,52 @@ class LaundryStartAlignmentTest(unittest.TestCase):
             WD_LEVEL_MODE._replace(schema=schema), model_attributes=_HQD_WD_ATTRIBUTES
         )
         params, _ = self.start(command, dryTime="0")
-        self.assertEqual(("3", "0", "0"),
+        # The flag is '1': drying on at level 3, as the Haier screen sends it
+        # (`_apply_hqd_dry_flag`); the 0 written to dryTime still goes as it is.
+        self.assertEqual(("3", "0", "1"),
                          (params["dryLevel"], params["dryTime"], params["dryProgFlag"]))
+
+    def test_an_hqd_washer_dryer_flags_a_level_without_time(self):
+        # hon-revived issue #106 (HWD80-B14959U1-S): dryLevel 2 with dryProgFlag 0
+        # washed only, with 1 it washed and dried. The Haier screen sends '1' whenever
+        # the drying is on (apk2 decomp.txt:4870946-4870966).
+        schema = _copy(WD_LEVEL_MODE.schema)
+        del schema["parameters"]["dryTime"]
+        command = self.command(
+            WD_LEVEL_MODE._replace(schema=schema), model_attributes=_HQD_WD_ATTRIBUTES
+        )
+        params, _ = self.start(command, dryLevel="2")
+        self.assertEqual(("2", "1"), (params["dryLevel"], params["dryProgFlag"]))
+
+    def test_an_hqd_washer_dryer_with_drying_off_sends_the_flag_off(self):
+        command = self.command(WD_LEVEL_MODE, model_attributes=_HQD_WD_ATTRIBUTES)
+        command.parameters["dryProgFlag"].value = "1"   # left by an earlier write
+        params, _ = self.start(command, dryLevel="0", dryTime="0")
+        self.assertEqual("0", params["dryProgFlag"])
+
+    def test_the_hqd_flag_rule_leaves_other_cases_alone(self):
+        # A fixed flag (the drying-only programmes' '1', or the HQD washers' '0'), a CHG
+        # washer-dryer, and an HQD washer keep what they sent before.
+        with self.subTest("fixed flag"):
+            params, _ = self.start(WD_WITH_FLAG, model_attributes=_HQD_WD_ATTRIBUTES)
+            self.assertEqual("0", params["dryProgFlag"])
+        with self.subTest("CHG"):
+            schema_less = _copy(WD_LEVEL_MODE.schema)
+            del schema_less["parameters"]["dryTime"]
+            command = self.command(
+                WD_LEVEL_MODE._replace(schema=schema_less), model_attributes={"platform": "CHG"}
+            )
+            params, _ = self.start(command, dryLevel="2")
+            self.assertEqual("0", params["dryProgFlag"])
+        with self.subTest("HQD washer"):
+            schema_less = _copy(WD_LEVEL_MODE.schema)
+            del schema_less["parameters"]["dryTime"]
+            command = self.command(
+                WD_LEVEL_MODE._replace(schema=schema_less), appliance_type="WM",
+                model_attributes=_HQD_WD_ATTRIBUTES,
+            )
+            params, _ = self.start(command, dryLevel="2")
+            self.assertEqual("0", params["dryProgFlag"])
 
     def test_a_dryer_timer_with_hygiene_goes_out_the_same_on_every_start(self):
         # A tumble dryer's start carries the duration in `dryTimeMM`, not the timer: 75
@@ -472,6 +516,23 @@ class LaundryStartAlignmentTest(unittest.TestCase):
         self.assertNotIn("dryTime", params)
         self.assertNotIn("dryProgFlag", params)
 
+    def test_a_washer_dryer_wash_only_goes_out_as_the_apps(self):
+        # Issue #150: the select's "no_dry" buffers `dryLevel '0'` and `dryTime '0'`, and
+        # the Start applies them as the button does. The app's wash-only body carries
+        # both (apk2 decomp.txt:1363091-1363107), although `dryTime` ranges from 1.
+        from custom_components.addhon.program_options import apply_pending_options
+
+        command = self.command(WD_WASH_DRY_REAL)
+        lowered: dict = {}
+        apply_pending_options(
+            command.parameters, {"dryLevel": "0", "dryTime": "0"}, lowered
+        )
+        asyncio.run(command.send())
+        params = self.api.sent[-1]["params"]
+        self.assertEqual(("0", "0"), (params["dryLevel"], params["dryTime"]))
+        self.assertNotIn("dryProgFlag", params)
+        self.assertEqual({"dryTime": 1}, lowered)
+
     def test_a_washer_dryer_with_level_and_time_takes_the_flag(self):
         params, _ = self.start(WD_WASH_DRY_REAL, dryTime="2")
         self.assertEqual(("0", "1"), (params["dryTime"], params["dryProgFlag"]))
@@ -524,6 +585,58 @@ class LaundryStartAlignmentTest(unittest.TestCase):
         snapshot = dict(payload)
         asyncio.run(command.send_exact(payload))
         self.assertEqual(snapshot, dict(payload))
+
+    # Issue #142: drying for a time, and the tail of `checkDryAndAutodoseOptions`.
+
+    def timed_start(self, category: _Category, options: dict, **send) -> dict:
+        """Apply the buffer as the Start button does, then send; the `parameters` out."""
+        from custom_components.addhon.program_options import apply_pending_options
+
+        command = self.command(category)
+        apply_pending_options(command.parameters, options)
+        asyncio.run(command.send(**send))
+        return self.api.sent[-1]["params"]
+
+    def test_a_chg_dryer_dries_for_a_time_as_the_apps_drying_page_sends_it(self):
+        params = self.timed_start(MIX, {"dryTime": "6", "dryLevel": "0"})
+        self.assertEqual("0", params["dryLevel"])
+        self.assertEqual("6", params["dryTime"])
+        # remainingTimes.dryTime["6"] of MIX_AND_DRY.
+        self.assertEqual("90", params["dryTimeMM"])
+        self.assertEqual("90", params["remainingTimeMM"])
+        self.assertNotIn("dryProgFlag", params)
+
+    def test_a_level_chosen_after_a_time_goes_without_the_flag(self):
+        params = self.timed_start(
+            MIX, {"dryLevel": "4", "dryTime": "0"}, chosen_options={"dryLevel", "dryTime"}
+        )
+        self.assertEqual("4", params["dryLevel"])
+        self.assertEqual("0", params["dryTime"])
+        self.assertNotIn("dryProgFlag", params)
+        self.assertEqual("136", params["dryTimeMM"])
+
+    def test_a_dryer_with_anti_crease_keeps_its_time_beside_the_level(self):
+        # The HLE H9A3TE-80/N's start from the app: level 4, time 4, no flag.
+        params, _ = self.start(MIX, dryLevel="4", anticrease="1")
+        self.assertEqual("4", params["dryTime"])
+        self.assertNotIn("dryProgFlag", params)
+        self.assertEqual("0", params["bestIroning"])
+        self.assertEqual("1", params["anticrease"])
+
+    def test_a_dryer_with_best_ironing_keeps_its_time_and_drops_anti_crease(self):
+        params, _ = self.start(MIX, dryLevel="1", bestIroning="1", anticrease="0")
+        self.assertEqual("4", params["dryTime"])
+        self.assertNotIn("dryProgFlag", params)
+        self.assertEqual("0", params["anticrease"])
+
+    def test_a_washer_dryer_with_anti_crease_keeps_the_level_mode(self):
+        schema = _copy(WD_LEVEL_MODE.schema)
+        schema["parameters"]["anticrease"] = _range("1", "0", "1")
+        params, _ = self.start(
+            WD_LEVEL_MODE._replace(schema=schema), model_attributes=_HQD_WD_ATTRIBUTES
+        )
+        self.assertEqual("0", params["dryTime"])
+        self.assertEqual("1", params["dryProgFlag"])
 
 
 if __name__ == "__main__":

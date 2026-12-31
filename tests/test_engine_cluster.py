@@ -7,7 +7,7 @@ golden (native output proven == pyhOn at checkpoint 5a) + behavioral pins.
 
 Covers: load_commands + sync on the real dump; send-path (prStr/programRules); a
 rich synthetic dataset (favourites, multi-program+ids, recover, zone>0,
-send_specific, program selection); rules on synthetic fixtures (incl. .triggers);
+program selection); rules on synthetic fixtures (incl. .triggers);
 Protocol.
 """
 from __future__ import annotations
@@ -216,10 +216,9 @@ def _native_snapshot() -> dict:
     az = NaAppliance(DictApi(_RICH_COMMANDS), dict(_INFO), zone=1)
     _run(az.load_commands())
     out["rich_zone1"] = _snap_appliance(az)
-    # send startProgram (prStr/programRules) + send_specific + only_mandatory
+    # send startProgram (prStr/programRules) + only_mandatory
     for label, fn in (("send_start", lambda c: c.send()),
-                      ("send_only_mandatory", lambda c: c.send(only_mandatory=True)),
-                      ("send_specific", lambda c: c.send_specific(["tempSel"]))):
+                      ("send_only_mandatory", lambda c: c.send(only_mandatory=True))):
         sapi = DictApi(_RICH_COMMANDS)
         ap = _build(NaAppliance, sapi)
         _run(fn(ap.commands["startProgram"]))
@@ -671,21 +670,6 @@ class ClusterBehaviorTest(unittest.TestCase):
             ],
             snap["send_start"],
         )
-        self.assertEqual(
-            [
-                (
-                    "startProgram",
-                    {
-                        "prCode": "1",
-                        "prStr": "PROGRAMS.REF.SUPER_COOL",
-                        "tempSel": 5,
-                    },
-                    {"remoteActionable": "1"},
-                    "PROGRAMS.REF.SUPER_COOL",
-                )
-            ],
-            snap["send_specific"],
-        )
 
     def test_legacy_category_program_send_payload_matches_exact_golden(self) -> None:
         api = DictApi(_RICH_COMMANDS)
@@ -1136,6 +1120,34 @@ class ClusterBehaviorTest(unittest.TestCase):
         self.assertEqual(float(fav.parameters["tempSel"].value), 7.0)
         self.assertEqual(str(fav.parameters["favourite"].value), "1")
 
+    def _favourite_temp(self, favourite: dict) -> float:
+        app = _build(NaAppliance, DictApi(_RICH_COMMANDS, favourites=[favourite]))
+        return float(app.commands["startProgram"].categories["MyFav"].parameters["tempSel"].value)
+
+    def test_a_favourite_with_its_values_inside_the_command_applies_them(self) -> None:
+        # The shape another hOn client read on a real washer: the groups sit inside
+        # `command`, beside commandName and programName.
+        self.assertEqual(6.0, self._favourite_temp({
+            "favouriteName": "MyFav",
+            "command": {"commandName": "startProgram",
+                        "programName": "PROGRAMS.REF.SUPER_COOL",
+                        "parameters": {"tempSel": "6"}}}))
+
+    def test_the_values_inside_the_command_win_over_those_beside_it(self) -> None:
+        self.assertEqual(6.0, self._favourite_temp({
+            "favouriteName": "MyFav",
+            "command": {"commandName": "startProgram",
+                        "programName": "PROGRAMS.REF.SUPER_COOL",
+                        "parameters": {"tempSel": "6"}},
+            "parameters": {"tempSel": "7"}}))
+
+    def test_a_null_value_keeps_the_programme_s_own(self) -> None:
+        self.assertEqual(5.0, self._favourite_temp({
+            "favouriteName": "MyFav",
+            "command": {"commandName": "startProgram",
+                        "programName": "PROGRAMS.REF.SUPER_COOL",
+                        "parameters": {"tempSel": None}}}))
+
     def test_a_favourite_knows_its_own_name(self) -> None:
         # Issue #112: a washer start sends a favourite's name as `prStr`, and the copy
         # still carries its base's category key, so the loader has to hand it over.
@@ -1448,7 +1460,7 @@ class _SendingAppliance(FakeAppliance):
     def sync_payload_to_params(self, params) -> None:
         pass
 
-    def sync_params_to_command(self, name) -> None:
+    def sync_params_to_command(self, name, sent=None) -> None:
         pass
 
 
@@ -1498,6 +1510,119 @@ class AncillaryPayloadTest(unittest.TestCase):
         ancillary = self._send(schema)
         self.assertEqual(["ecoMode"], list(ancillary))
         self.assertEqual(0.0, float(ancillary["ecoMode"]))
+
+
+class ProgramRulesEchoTest(unittest.TestCase):
+    """`programRules` rides a washer-dryer or air-conditioner start, as the app's. #150.
+
+    The app's WD starts in the #150 diagnostics carry the category's rule tree, the
+    node's `fixedValue`, as an object in `ancillaryParameters`; so do its AC starts.
+    Every other command and type keeps leaving it out.
+    """
+
+    def _ancillary(
+        self, schema: dict, appliance_type: str, *, name: str = "startProgram",
+        category: str = "PROGRAMS.WM_WD.IOT_WASH_RESISTANT_COLORED",
+    ) -> tuple[dict, NaCommand]:
+        appliance = _SendingAppliance()
+        appliance.appliance_type = appliance_type
+        command = NaCommand(name, json.loads(json.dumps(schema)), appliance,
+                            category_name=category)
+        asyncio.run(command.send())
+        _, _, ancillary, _ = appliance.api.sent[-1]
+        return ancillary, command
+
+    def test_a_washer_dryer_start_carries_the_rule_tree_as_an_object(self) -> None:
+        ancillary, _ = self._ancillary(_WD_WASH_DRY_REAL, "WD")
+        self.assertEqual(
+            _WD_WASH_DRY_REAL["ancillaryParameters"]["programRules"]["fixedValue"],
+            ancillary["programRules"],
+        )
+
+    def test_an_air_conditioner_start_carries_the_rule_tree(self) -> None:
+        ancillary, _ = self._ancillary(_AC_IOT_COOL, "AC", category="PROGRAMS.AC.IOT_COOL")
+        self.assertEqual(
+            _AC_IOT_COOL["ancillaryParameters"]["programRules"]["fixedValue"],
+            ancillary["programRules"],
+        )
+
+    def test_the_sent_tree_is_a_copy(self) -> None:
+        # A later change to what went out must not reach the rules the command applies.
+        ancillary, command = self._ancillary(_WD_WASH_DRY_REAL, "WD")
+        ancillary["programRules"]["dryLevel"].clear()
+        self.assertEqual(
+            _WD_WASH_DRY_REAL["ancillaryParameters"]["programRules"]["fixedValue"],
+            command.parameters["programRules"].value,
+        )
+
+    def test_other_types_and_commands_leave_it_out(self) -> None:
+        for appliance_type, name in (("WM", "startProgram"), ("TD", "startProgram"),
+                                     ("REF", "startProgram"), ("WD", "settings"),
+                                     ("AC", "settings")):
+            with self.subTest(type=appliance_type, command=name):
+                ancillary, _ = self._ancillary(_WD_WASH_DRY_REAL, appliance_type, name=name)
+                self.assertNotIn("programRules", ancillary)
+
+    def test_a_rule_node_without_a_tree_is_left_out(self) -> None:
+        schema = json.loads(json.dumps(_WD_WASH_DRY_REAL))
+        schema["ancillaryParameters"]["programRules"] = {
+            "typology": "fixed", "category": "command", "mandatory": 0, "fixedValue": "0"}
+        ancillary, _ = self._ancillary(schema, "WD")
+        self.assertNotIn("programRules", ancillary)
+
+
+# The resumeProgram schema of the washer-dryer in the #150 diagnostics (ivanmerga,
+# 2026-11-23); robmoss's and paps42's carry the same two nodes.
+_WD_RESUME_REAL = {
+    "parameters": {
+        "pause": {"typology": "fixed", "category": "command", "mandatory": 1, "fixedValue": "0"},
+        "restartGN": {"typology": "fixed", "category": "command", "mandatory": 0, "fixedValue": "1"},
+    },
+}
+
+
+class ResumeRestartTest(unittest.TestCase):
+    """A washer resume carries `restartGN` only after a night wash, as the app's.
+
+    `getWmWdSendCommandPayload` (apk2 decomp.txt:1361985-1362041): `{pause: 0}`, plus
+    `restartGN '1'` when the shadow's `nightWashStatus` is '1' and the schema has it.
+    """
+
+    def _sent(self, appliance_type: str, night_wash=None, *, schema=None) -> tuple[dict, dict]:
+        appliance = _SendingAppliance()
+        appliance.appliance_type = appliance_type
+        shadow = {} if night_wash is None else {"nightWashStatus": night_wash}
+        appliance.attributes = {"parameters": shadow}
+        payload = json.loads(json.dumps(schema or _WD_RESUME_REAL))
+        command = NaCommand("resumeProgram", payload, appliance)
+        asyncio.run(command.send())
+        _, params, _, _ = appliance.api.sent[-1]
+        return params, command.parameter_groups["parameters"]
+
+    def test_a_resume_without_night_wash_sends_pause_alone(self) -> None:
+        for appliance_type in ("WM", "WD"):
+            for night_wash in (None, "0"):
+                with self.subTest(type=appliance_type, night_wash=night_wash):
+                    params, _ = self._sent(appliance_type, night_wash)
+                    self.assertEqual({"pause": "0"}, params)
+
+    def test_a_resume_after_a_night_wash_keeps_restart(self) -> None:
+        params, _ = self._sent("WD", "1")
+        self.assertEqual({"pause": "0", "restartGN": "1"}, params)
+
+    def test_the_command_keeps_its_restart_node(self) -> None:
+        # Only the body loses the key: the next resume after a night wash still has it.
+        _, group = self._sent("WM", "0")
+        self.assertIn("restartGN", group)
+
+    def test_other_types_are_unchanged(self) -> None:
+        params, _ = self._sent("TD", "0")
+        self.assertEqual({"pause": "0", "restartGN": "1"}, params)
+
+    def test_a_schema_without_restart_is_unchanged(self) -> None:
+        schema = {"parameters": {"pause": _WD_RESUME_REAL["parameters"]["pause"]}}
+        params, _ = self._sent("WM", "0", schema=schema)
+        self.assertEqual({"pause": "0"}, params)
 
 
 class DryTimePayloadTest(unittest.TestCase):
@@ -2026,6 +2151,144 @@ class ProgramNameRecoveryTest(unittest.TestCase):
             default.commands["startProgram"].category,
             self._recovered(self._entry(None)).commands["startProgram"].category,
         )
+
+
+class AcShadowUnsyncedTest(unittest.TestCase):
+    """Issue #152: an AC's `echoStatus` is never copied from the shadow into a command.
+
+    Live test of 2026-11-23 on a real AC: a delivered `settings` send with
+    echoStatus=1 left the shadow at 0, its lastUpdate frozen since 2025-02-10. A copy
+    from the shadow would put that 0 back into `settings`, and every whole-group send
+    (temperature, fan, any switch) would undo the value Home Assistant wrote.
+    """
+
+    def _app(self, appliance_type: str, api=None):
+        from custom_components.addhon.client.engine.attributes import HonAttribute
+
+        info = dict(_INFO, applianceTypeName=appliance_type)
+        app = NaAppliance(api or FakeApi(), info, zone=0)
+        settings = NaCommand(
+            "settings",
+            {"parameters": {
+                "tempSel": _range(default="22", lo="16", hi="30", inc="1"),
+                "echoStatus": _range(default="0", lo="0", hi="1", inc="1"),
+            }},
+            app,
+        )
+        app._commands = {"settings": settings}
+        app._attributes = {"parameters": {
+            "tempSel": HonAttribute({"parNewVal": "24"}),
+            "echoStatus": HonAttribute({"parNewVal": "0"}),
+        }}
+        return app, settings
+
+    def test_ac_sync_keeps_the_written_echo_status(self) -> None:
+        app, settings = self._app("AC")
+        settings.settings["echoStatus"].value = "1"
+        app.sync_params_to_command("settings")
+        self.assertEqual("1", str(settings.settings["echoStatus"].value))
+        # Every other key still follows the shadow.
+        self.assertEqual("24", str(settings.settings["tempSel"].value))
+
+    def test_other_types_still_sync_echo_status(self) -> None:
+        app, settings = self._app("WC")
+        settings.settings["echoStatus"].value = "1"
+        app.sync_params_to_command("settings")
+        self.assertEqual("0", str(settings.settings["echoStatus"].value))
+
+    def test_ac_next_send_carries_the_written_value_after_a_stale_push(self) -> None:
+        api = FakeApi()
+        app, settings = self._app("AC", api)
+        settings.settings["echoStatus"].value = "1"
+        self.assertIs(True, _run(settings.send()))
+        # Once the 10 s shield is over, a push re-reports the stale 0, as the live
+        # shadow did, then resyncs.
+        app.attributes["parameters"]["echoStatus"]._lock_timestamp = None
+        app.attributes["parameters"]["echoStatus"].update(
+            {"parName": "echoStatus", "parNewVal": "0"}
+        )
+        app.sync_params_to_command("settings")
+        settings.settings["tempSel"].value = "25"
+        self.assertIs(True, _run(settings.send()))
+        self.assertEqual("1", str(api.sent[1][1]["echoStatus"]))
+        self.assertEqual("25", str(api.sent[1][1]["tempSel"]))
+
+    def test_shadow_unsynced_is_ac_echo_status_only(self) -> None:
+        from custom_components.addhon.client.engine.appliance import shadow_unsynced
+
+        self.assertTrue(shadow_unsynced("AC", "echoStatus"))
+        self.assertTrue(shadow_unsynced("ac", "echoStatus"))
+        self.assertFalse(shadow_unsynced("AC", "screenDisplayStatus"))
+        self.assertFalse(shadow_unsynced("WC", "echoStatus"))
+        self.assertFalse(shadow_unsynced(None, "echoStatus"))
+
+
+class NonMappingTriggerDataTest(unittest.TestCase):
+    """A rule trigger whose data is not a mapping is skipped with a DEBUG line; the
+    catalog still loads and the other rules still apply (synthetic catalog)."""
+
+    def _attrs(self) -> dict:
+        return {
+            "parameters": {
+                "mode": _enum("cold", ["cold", "hot"]),
+                "fan": _enum("1", ["1", "2"]),
+                "temp": _range(default="20", lo="16", hi="30"),
+            },
+            "rules": {"r": _rule({
+                "temp": {
+                    "mode": {"hot": {"typology": "fixed", "fixedValue": "25"}},
+                    # Top-level trigger data that is not a mapping.
+                    "fan": "2",
+                    "$installationType": ["x"],
+                },
+                # Nested extra-condition data that is not a mapping either.
+                "fan": {"mode": {"hot": {"temp": None}}},
+            })},
+        }
+
+    def test_the_catalog_loads_and_the_valid_rule_applies(self) -> None:
+        logger = "custom_components.addhon.client.engine.rules"
+        with self.assertLogs(logger, level="DEBUG") as logs:
+            c = NaCommand("c", json.loads(json.dumps(self._attrs())), FakeAppliance())
+        c.parameters["mode"].value = "hot"
+        self.assertEqual(25, c.parameters["temp"].value)
+        skipped = [line for line in logs.output if "skipped" in line]
+        self.assertEqual(3, len(skipped))
+        self.assertTrue(all(line.startswith("DEBUG:") for line in skipped))
+        self.assertTrue(any("trigger fan data is str" in line for line in skipped))
+        self.assertTrue(any("trigger temp data is NoneType" in line for line in skipped))
+
+
+class NonMappingRuleTargetTest(unittest.TestCase):
+    """A rule whose target parameter value is not a mapping is skipped with a DEBUG
+    line; the catalog still loads and the other rules still apply (synthetic catalog)."""
+
+    def _attrs(self) -> dict:
+        return {
+            "parameters": {
+                "mode": _enum("cold", ["cold", "hot"]),
+                "fan": _enum("1", ["1", "2"]),
+                "temp": _range(default="20", lo="16", hi="30"),
+            },
+            "rules": {"r": _rule({
+                "temp": {"mode": {"hot": {"typology": "fixed", "fixedValue": "25"}}},
+                # Target parameter values that are not a mapping.
+                "fan": "2",
+                "mode": ["cold"],
+            })},
+        }
+
+    def test_the_catalog_loads_and_the_valid_rule_applies(self) -> None:
+        logger = "custom_components.addhon.client.engine.rules"
+        with self.assertLogs(logger, level="DEBUG") as logs:
+            c = NaCommand("c", json.loads(json.dumps(self._attrs())), FakeAppliance())
+        c.parameters["mode"].value = "hot"
+        self.assertEqual(25, c.parameters["temp"].value)
+        skipped = [line for line in logs.output if "skipped" in line]
+        self.assertEqual(2, len(skipped))
+        self.assertTrue(all(line.startswith("DEBUG:") for line in skipped))
+        self.assertTrue(any("Rule on fan skipped: its value is str" in line for line in skipped))
+        self.assertTrue(any("Rule on mode skipped: its value is list" in line for line in skipped))
 
 
 if __name__ == "__main__":

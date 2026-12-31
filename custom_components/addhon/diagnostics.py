@@ -17,6 +17,9 @@ Per appliance the dump carries, beyond the bare key list it used to emit:
                     which `tempZ*` keys the shadow carries. Without it, a
                     zone-indexing report (issue #75) needs a round trip to the
                     reporter before it can even be diagnosed.
+  * `appliance_attributes` - the attributes of this unit in the account's appliance
+                    list, as of setup: every name, and the values of the keys known to
+                    be a version, a type or a heat pump's setup (`dump_mask`, #158);
   * `attributes`  - the attribute VALUES (telemetry/state), recursively redacted;
   * `statistics` / `attributes_overridden` - where those values came from.
                     `attributes` is the flat result of merging the statistics
@@ -35,6 +38,9 @@ Per appliance the dump carries, beyond the bare key list it used to emit:
                     combined, and the third joins both against the command schema.
                     Without them no option name in `commands` or `program_options`
                     could be matched to what the cloud accepts (issue #106).
+  * `pushed_option_slots` - the realtime pushes that named a numbered slot
+                    (`opt1..opt9`) the first map gives a real name: slot, name and
+                    when, never the value, nothing translated.
   * `commands`    - the writable schema per command param: value + enum + min/max/
                     step + typology, so a maintainer sees the real ranges/options;
   * `coverage`    - the signal: which bare attribute keys and which writable command
@@ -55,6 +61,11 @@ Per appliance the dump carries, beyond the bare key list it used to emit:
                     Its `states` map adds what each live entity is PUBLISHING --
                     state, unit, device and state class -- beside the raw value
                     it was computed from.
+  * `air_to_water` - for an air-to-water heat pump alone (issue #158): five reads the
+                    hOn app makes and this integration does not, sent once each while
+                    the file is made, with their outcomes; the shadow values whose own
+                    text is not the one `attributes` prints; the command catalog as the
+                    cloud sent it.
 
 The entry-level `platforms` block is the same reading one level up, and it exists
 for the case the per-appliance one cannot cover: when setup fails there are no
@@ -83,11 +94,16 @@ from datetime import datetime, timezone
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from .client.air_to_water_forms import APPLIANCE as AW_READ_APPLIANCE
+from .client.air_to_water_forms import setup_attribute_sources
+from .client.engine.attributes import HonAttribute
 from .client.engine.cycle_log import is_identity_key
+from .client.transport.air_to_water_reads import all_not_run
 from .const import (
     ACCOUNT_DEVICE_SUFFIX,
     APPLIANCE_AC,
     APPLIANCE_AP,
+    APPLIANCE_AW,
     APPLIANCE_FR,
     APPLIANCE_FRE,
     APPLIANCE_HO,
@@ -96,6 +112,7 @@ from .const import (
     APPLIANCE_IH,
     APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
+    APPLIANCE_WC,
     APPLIANCE_WD,
     APPLIANCE_WM,
     CONF_ENABLE_DEBUG,
@@ -106,6 +123,8 @@ from .const import (
     PROGRAM_PARAM_NAMES,
 )
 from .debug_utils import _MAC_RE, redact_id
+from .dump_mask import HIDDEN, attribute_block, clear, without_mac
+from .dump_mask import catalog as shown_catalog
 from .hon_commands import SETTINGS_COMMANDS, param_range, param_values
 from .hpwh import (
     HPWH_DATE,
@@ -434,6 +453,30 @@ _CUSTOM_ENTITY_SOURCES: tuple[dict, ...] = (
         "types": (APPLIANCE_REF, APPLIANCE_FR, APPLIANCE_FRE),
         "read": ("tempSelZ3",),
     },
+    # The wine cellar's programme select, one per zone (`HonWineProgramSelect`). It
+    # reads the zone's programme code from the shadow and writes the zone's pair by
+    # name in a `startProgram` of the chosen programme, the pair alone.
+    {
+        "tag": "select.wine_program",
+        "types": (APPLIANCE_WC,),
+        "read": ("prCode",),
+        "write": ("prCode", "tempSel"),
+        "write_command": "startProgram",
+    },
+    {
+        "tag": "select.wine_program_zone2",
+        "types": (APPLIANCE_WC,),
+        "read": ("prCodeZ2",),
+        "write": ("prCodeZ2", "tempSelZ2"),
+        "write_command": "startProgram",
+    },
+    {
+        "tag": "select.wine_program_zone3",
+        "types": (APPLIANCE_WC,),
+        "read": ("prCodeZ3",),
+        "write": ("prCodeZ3", "tempSelZ3"),
+        "write_command": "startProgram",
+    },
     # The four fridge mode switches (#93). One row each, keyed on the `switch.<key>` tag
     # -- the `<domain>.<unique_id suffix>` join key -- because a row filed under any other
     # name never joins and the entity reports a null source.
@@ -735,6 +778,40 @@ def _redact(value):
     return _jsonable(value)
 
 
+def _without_macs(value, name=""):
+    """`value` with every leaf as `_jsonable` prints it, less a MAC with no separators.
+
+    `_jsonable` masks the ones written with ":" or "-". The rule for the others also
+    fits a base64 text or a request id by accident, so it is not part of `_redact`: it
+    runs over the sections where no legitimate value of a real dump matches it.
+    """
+    if isinstance(value, Mapping):
+        return {key: _without_macs(item, key) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_macs(item, name) for item in value]
+    sent = value._value if isinstance(value, HonAttribute) else None
+    return without_mac(_jsonable(value), name, sent if isinstance(sent, str) else None)
+
+
+def _attributes_without_macs(attributes: Mapping) -> dict:
+    """The `attributes` section less the MAC addresses with no separators (#158).
+
+    A setting mirrors the shadow parameter of its name as a number, whose text is gone:
+    `settings.<name>` is hidden with `<name>` when it holds the same value.
+    """
+    shown = _without_macs(attributes)
+    hidden = {
+        name: _jsonable(attributes[name])
+        for name, value in shown.items()
+        if value == HIDDEN
+    }
+    for name in shown:
+        _, dot, bare = str(name).rpartition(".")
+        if dot and bare in hidden and _same_scalar(shown[name], hidden[bare]):
+            shown[name] = HIDDEN
+    return shown
+
+
 def _favourite_placeholders(appliance) -> dict[str, str]:
     """Each favourite name of this appliance -> the stable token that replaces it.
 
@@ -933,6 +1010,80 @@ def _model_attributes(appliance) -> dict:
     if not isinstance(raw, Mapping):
         return {}
     return {str(name): value for name, value in raw.items()}
+
+
+_APPLIANCE_ATTRIBUTES_CAVEAT = (
+    "From the appliance list read when the integration was set up, not refreshed since. "
+    "Names are complete; a value is shown only for keys known to be a version, a type "
+    "or a heat pump's setup, the others give type and length."
+)
+
+
+def _appliance_attributes(appliance) -> dict:
+    """The attributes of this UNIT in the account's appliance list (issue #158).
+
+    Neither the shadow nor the model catalogue: the hOn app decides from these what an
+    air-to-water heat pump is connected to (`configSetup`, `zone1Type`, ...). Every
+    type has them and their names are not all known, hence `dump_mask`'s allowed list.
+    """
+    return {
+        "as_of": "setup",
+        "caveat": _APPLIANCE_ATTRIBUTES_CAVEAT,
+        **attribute_block(getattr(appliance, "info", None)),
+    }
+
+
+_AIR_TO_WATER_CAVEAT = (
+    "Read from the cloud while this file was being made, each request sent once: a "
+    "refusal is reported, never retried. Values of keys the hOn app does not read, and "
+    "names the user wrote, give type and length."
+)
+
+
+def _raw_shadow_values(attributes: Mapping) -> dict:
+    """The shadow values whose own text is not the one `attributes` prints (#158).
+
+    The engine turns a numeric text into a number, so the `errors` '00' the hOn app
+    compares against prints as 0. The text the cloud sent is still in the attribute.
+    """
+    raw = {
+        name: value._value
+        for name, value in attributes.items()
+        if isinstance(value, HonAttribute)
+    }
+    return {
+        name: clear(text, name)
+        for name, text in raw.items()
+        if str(text) != str(_jsonable(attributes[name]))
+    }
+
+
+def _air_to_water_section(
+    listed: Mapping, attributes: Mapping, extra: Mapping | None
+) -> dict:
+    """What an air-to-water heat pump adds to its block (issue #158).
+
+    `listed` is the `appliance_attributes` section. `extra` is what `_air_to_water_extra`
+    brought back, None for a caller with no client. The answers were already reduced
+    where they were read (`air_to_water_forms`).
+    """
+    extra = _air_to_water_nothing("no_session") if extra is None else extra
+    return {
+        "caveat": _AIR_TO_WATER_CAVEAT,
+        # The question the reads were added for: which source, if any, says how the
+        # unit is connected.
+        "setup_attributes": setup_attribute_sources(
+            listed, extra["reads"][AW_READ_APPLIANCE]
+        ),
+        "reads": dict(extra["reads"]),
+        "raw_shadow_values": _raw_shadow_values(attributes),
+        "raw_command_catalog": extra["catalog"],
+    }
+
+
+def _air_to_water_nothing(reason: str, catalog: str = "not_available") -> dict:
+    """The shape of `_air_to_water_extra`, with nothing in it."""
+    return {"reads": all_not_run(reason), "catalog": {"state": catalog}}
 
 
 # The three sections below turn one opaque cloud datum into something a maintainer can
@@ -1364,6 +1515,8 @@ _CYCLE_LOG_OUTCOMES = frozenset({
     "failed", "cancelled",
 })
 _CYCLE_LOG_EDGES = frozenset({"start", "end"})
+# Where a command's follow-up came from when not from the `commandHistory` slot.
+_CYCLE_LOG_BY = frozenset({"push"})
 _CYCLE_LOG_TEXT_MAX = 64
 # The cloud's instants among the keys a read of the context is summarised with.
 _CYCLE_LOG_CLOUD_KEYS = frozenset({
@@ -1506,13 +1659,16 @@ _CYCLE_LOG_FIELDS = {
         "name": _log_text, "programme": _log_text, "sent": _log_cloud,
         "outcome": _log_token(_CYCLE_LOG_OUTCOMES), "result_code": _log_text,
         "error": _log_text, "estimated_min": _log_int, "executed_at": _log_cloud,
-        "delay_s": _log_int,
+        "delay_s": _log_int, "by": _log_token(_CYCLE_LOG_BY),
     },
     "cycle_read": {
         "edge": _log_token(_CYCLE_LOG_EDGES), "asked_at": _log_cloud, "reads": _log_reads,
         "outcome": _log_token(_CYCLE_LOG_OUTCOMES),
     },
-    "statistics": {"new_rows": _log_loads, "changed": _log_changes, "truncated": _log_int},
+    "statistics": {
+        "new_rows": _log_loads, "changed": _log_changes, "truncated": _log_int,
+        "rejected": _log_text,
+    },
     # A state is text the user can have written (a favourite's name on `program_name`):
     # bounded here, masked with the block by `_mask_favourites`.
     "entity": {"key": _log_text, "before": _log_text, "after": _log_text},
@@ -1582,21 +1738,30 @@ _STATISTICS_VERSIONS = frozenset({"v1", "v2"})
 def _statistics_source(appliance) -> dict | None:
     """`{version, fallback}` of the last statistics read (`HonAppliance.statistics_source`,
     issue #138), rebuilt: the version only from the two the engine writes, the fallback
-    only as `empty` or a bare exception class name; anything else prints as null. None
+    only as `empty`, `shape` or a bare exception class name; anything else prints as
+    null. `rejected`, printed only when the engine wrote it (a v2 answer discarded: an
+    error body, or `stale` for a cycle counter that went down),
+    takes the same rule as the fallback, and so does `maintenance_rejected` (a
+    `/maintenance-cycle` error body discarded, the last cleaning counters kept). None
     for an engine without the property or before its first read."""
     source = getattr(appliance, "statistics_source", None)
     if not isinstance(source, Mapping):
         return None
     version = source.get("version")
-    fallback = source.get("fallback")
-    return {
+    printed = {
         "version": version if type(version) is str and version in _STATISTICS_VERSIONS else None,
-        "fallback": (
-            fallback
-            if type(fallback) is str and fallback.isidentifier() and len(fallback) <= 64
-            else None
-        ),
+        "fallback": _statistics_reason(source.get("fallback")),
     }
+    for key in ("rejected", "maintenance_rejected"):
+        if key in source:
+            printed[key] = _statistics_reason(source.get(key))
+    return printed
+
+
+def _statistics_reason(reason) -> str | None:
+    """A fallback or rejection reason as the dump prints it: a bare name of at most 64
+    characters, null otherwise."""
+    return reason if type(reason) is str and reason.isidentifier() and len(reason) <= 64 else None
 
 
 def _cycle_log_section(appliance) -> dict | None:
@@ -1651,9 +1816,11 @@ def _history_recovery(appliance) -> dict | None:
     """{command name: how the last catalog load chose the category it restored}.
 
     The engine's `HonAppliance.history_recovery`: `program`, `category`,
-    `programName`, `prCode` or `machMode` name the discriminant, `default` means the
-    values went on the default category, `none` that nothing was recovered. Issue
-    #115: `commands` showed a category active and could not say why.
+    `programName`, `prCode` or `machMode` name the discriminant, `favourite` a
+    favourite the start's title named, `panel` a start made on the panel, pointed
+    from its activity (issue #138), `default` means the values went on the default
+    category, `none` that nothing was recovered. Issue #115: `commands` showed a
+    category active and could not say why.
 
     None for an engine without the property (or one that raises), so that it is not
     read as {} -- a load that recovered nothing.
@@ -1666,6 +1833,38 @@ def _history_recovery(appliance) -> dict | None:
     if not isinstance(raw, Mapping):
         return None
     return {str(name): str(how) for name, how in raw.items()}
+
+
+def _pushed_option_slots(appliance) -> dict | None:
+    """{optN: {"name": the catalog's name for it, "at": UTC instant}}: the last push
+    that named a numbered option slot the catalog maps to a real name.
+
+    The engine's `HonAppliance.pushed_option_slots`. The app never translates an
+    `optN` it reads (apk2 decomp.txt @993275-993371, @3217930-3217960) and our dumps
+    show `optN` in the shadow only on slots the catalog does NOT map: a mapped one
+    would be a push the cloud left untranslated. Recorded only, no value, nothing
+    renamed. Slot and name are bounded like every other cloud string here.
+
+    None for an engine without the property (or one that raises), so that it is not
+    read as {} -- no such push since the integration started.
+    """
+    try:
+        raw = getattr(appliance, "pushed_option_slots", None)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: pushed option slots unreadable", exc_info=True)
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, dict[str, str | None]] = {}
+    for slot, row in raw.items():
+        key = _bounded_text(slot, _PROGRAM_MATRIX_VALUE_MAX_CHARS)
+        if key is None or not isinstance(row, Mapping):
+            continue
+        out[key] = {
+            "name": _bounded_text(row.get("name"), _PROGRAM_MATRIX_VALUE_MAX_CHARS),
+            "at": _stamp_text(row.get("at")),
+        }
+    return out
 
 
 # A runaway guard, as `_STAMP_MAX_ROWS` is: the commands payload of every appliance
@@ -2366,7 +2565,7 @@ def _program_rules_digest(parameter) -> dict | None:
     return digest
 
 
-def _option_drops() -> dict[str, tuple[str, ...]]:
+def _option_drops(app_type: str | None = None) -> dict[str, tuple[str, ...]]:
     """`param name -> sentinel values the entity gate ignores`, from the real tables.
 
     The gate does not ask "has this parameter >= 2 values" but "has it >= 2 values that
@@ -2385,10 +2584,12 @@ def _option_drops() -> dict[str, tuple[str, ...]]:
     module that will not import costs its own drops, which can only make the section
     LOOSER (a sentinel-only parameter reads as settable) and never invent a restriction.
 
-    Drops are unioned when two descriptions name the same parameter -- the WM and TD
-    `dryLevel` rows do. Today they carry the identical tuple, so the union is exact; if
-    they ever diverge it would make this section stricter than the looser of the two, which
-    is the safe direction for a report a maintainer reads as "no control here".
+    Only the descriptions of `app_type` count, when it is given, as the gate only ever
+    weighs those: the washer-dryer's `dryLevel` row keeps "0" as a choice (issue #150)
+    while the washer's and the dryer's drop it. Drops are still unioned when two
+    descriptions of the same type name the same parameter, which makes this section
+    stricter than the looser of the two, the safe direction for a report a maintainer
+    reads as "no control here". Without `app_type` every description counts.
     """
     drops: dict[str, tuple[str, ...]] = {}
     tables: list = []
@@ -2407,6 +2608,8 @@ def _option_drops() -> dict[str, tuple[str, ...]]:
             continue
     for table in tables:
         for desc in table:
+            if app_type is not None and app_type not in (getattr(desc, "types", None) or ()):
+                continue
             drop = tuple(getattr(desc, "drop", ()) or ())
             if not drop:
                 continue
@@ -2521,7 +2724,7 @@ def _program_option_matrix(appliance) -> dict:
         return {}
     # The sentinel tuples the entity gate ignores, so `settable` here means what it means
     # there (see `_option_drops`).
-    drops = _option_drops()
+    drops = _option_drops(getattr(appliance, "appliance_type", None))
     ordered = sorted(categories.items())
     truncated = len(ordered) > _PROGRAM_MATRIX_MAX_PROGRAMS
     per_program: dict[str, dict] = {}
@@ -4510,6 +4713,47 @@ def _drop_superseded_ref_program(mapped, app_type, appliance):
     return (mapped_attrs - superseded, mapped_params, sources, missing)
 
 
+def _drop_withheld_ac_switches(mapped, app_type, appliance):
+    """Un-map what the AC switches THIS appliance does not get would have written.
+
+    `_mapped_sets` is keyed by TYPE, while `ac_command.ac_switch_withheld` decides per
+    appliance, so its answer is corrected here, as `_drop_superseded_ref_program` does
+    for the fridge program select. The rows of the switches leave the index, and their
+    parameters leave the mapped ones unless another row still reads or writes them.
+    """
+    if app_type != APPLIANCE_AC:
+        return mapped
+    try:
+        from .ac_command import AC_WITHHELD_SWITCHES, ac_switch_withheld
+
+        withheld = {
+            f"switch.{key}": param
+            for key, param in AC_WITHHELD_SWITCHES.items()
+            if ac_switch_withheld(appliance, key)
+        }
+    except Exception:
+        # Diagnostics must never cost the dump: keep the type-level answer.
+        _LOGGER.debug("Diagnostics: withheld switch check failed", exc_info=True)
+        return mapped
+    mapped_attrs, mapped_params, sources, missing = mapped
+    if sources is None or not withheld:
+        return mapped
+    sources = {tag: row for tag, row in sources.items() if tag not in withheld}
+    still_used = {
+        name
+        for row in sources.values()
+        if row
+        for half in ("read", "write")
+        for name in row.get(half) or ()
+    }
+    return (
+        mapped_attrs,
+        mapped_params - (set(withheld.values()) - still_used),
+        sources,
+        missing,
+    )
+
+
 def _appliance_block(
     appliance_id: str,
     data: Mapping,
@@ -4517,6 +4761,7 @@ def _appliance_block(
     now: datetime | None = None,
     energy_counters: Mapping | None = None,
     option_sources: Mapping | None = None,
+    air_to_water: Mapping | None = None,
 ) -> dict:
     """Build the (redacted) diagnostics block for a single appliance.
 
@@ -4542,6 +4787,9 @@ def _appliance_block(
     `option_sources` is what the programme-option entities noted on the coordinator
     (`const.PROGRAM_OPTION_SOURCES`) about where each value came from (issue #138),
     trailing and None by default for the same reasons.
+
+    `air_to_water` is what `_air_to_water_extra` brought back for an air-to-water heat
+    pump, read only for that type and trailing for the same reasons.
     """
     appliance = data.get("appliance")
     app_type = data.get("type")
@@ -4585,6 +4833,7 @@ def _appliance_block(
     commands = _command_schema(appliance)
     program_options_matrix = _program_option_matrix(appliance)
     model_attributes = _model_attributes(appliance)
+    appliance_attributes = _appliance_attributes(appliance)
     # Read HERE, above `_redact`, which runs on the last line of this function, and from
     # the SAME local the block prints below rather than from a second read of
     # `appliance.model_attributes`. Two reads would disagree in the one case that matters:
@@ -4611,6 +4860,7 @@ def _appliance_block(
     # incapable of disagreeing.
     mapped = _mapped_sets(app_type)
     mapped = _drop_superseded_ref_program(mapped, app_type, appliance)
+    mapped = _drop_withheld_ac_switches(mapped, app_type, appliance)
     coverage = _coverage(app_type, attributes, statistics, appliance, mapped)
     # Built from `newest_stamp`, the third value of the SAME `_attribute_timestamps`
     # pass that produced the printed `attributes_last_update` map below, never from a
@@ -4661,6 +4911,9 @@ def _appliance_block(
         # what stops the next section from being dropped wherever its patch happened
         # to apply cleanly.
         "model_attributes": model_attributes,
+        # What the account's list says of this unit, after what the catalogue says of
+        # the model: same kind of row, another source.
+        "appliance_attributes": appliance_attributes,
         # The two option-vocabulary sections sit here, between `model_attributes` and the
         # reserved `zone_map` slot, because they are model-level catalogue data too -- one
         # is `applianceModel.options`, the other decodes a row of the map directly above --
@@ -4674,6 +4927,9 @@ def _appliance_block(
         # toggles, an unrelated thing -- and a second one inside an appliance would make
         # every grep and every jq filter over an issue attachment ambiguous.
         "appliance_options": appliance_options,
+        # Beside the map it is checked against: the pushes that named one of its
+        # numbered slots untranslated, recorded for the dump only.
+        "pushed_option_slots": _pushed_option_slots(appliance),
         # Directly under the base64 it decodes, which is the whole ergonomics of it: a
         # reader who has just scrolled past 1180 opaque characters should find out what
         # they say on the next line. Omitted for a model with no matrix -- every appliance
@@ -4690,8 +4946,8 @@ def _appliance_block(
         "last_command_delivery": _last_command_delivery(attributes, command_history),
         # Above `attributes`, whose `commandHistory` is the single-slot echo of the same
         # data: the list says what was sent before the slot was overwritten or nulled.
-        "command_history": command_history,
-        "attributes": dict(attributes),
+        "command_history": _without_macs(command_history),
+        "attributes": _attributes_without_macs(attributes),
         # BESIDE the values, never inside them. `attributes` above has one
         # contract -- a flat name -> value echo of what the device said -- and a
         # section that turned its leaves into {value, last_update} objects would
@@ -4721,7 +4977,7 @@ def _appliance_block(
         # it, so any key the device shadow also publishes shows the shadow's value
         # there and survives only here. `attributes_overridden` names those keys,
         # and is always present -- `{}` is the finding "no key had two sources".
-        "statistics": dict(statistics),
+        "statistics": _without_macs(statistics),
         # Which statistics endpoint the map above came from (issue #138): the app's
         # v2 on the laundry types, v1 otherwise or after v2 failed, with the reason.
         # Omitted before the first read.
@@ -4780,6 +5036,16 @@ def _appliance_block(
             else {}
         ),
         "future_capabilities": future,
+        # Last, being the longest and of one type only.
+        **(
+            {
+                "air_to_water": _air_to_water_section(
+                    appliance_attributes, attributes, air_to_water
+                )
+            }
+            if app_type == APPLIANCE_AW
+            else {}
+        ),
     }
     # Favourites LAST, over the finished and already redacted block: their names are
     # free text the user typed, and they surface in more places than any one section
@@ -5731,7 +5997,14 @@ _FETCH_ACCOUNTS = frozenset(
 # the session, which declares the same tokens as `SETUP_DROP_REASONS` and is pinned
 # against this tuple by a drift guard; a reason this build does not know is a reason
 # this build cannot vouch for, so it is dropped instead of printed.
-_FETCH_SKIP_REASONS = ("not_a_dict", "bad_zone", "construction_error", "mac_empty")
+_FETCH_SKIP_REASONS = (
+    "not_a_dict",
+    "bad_zone",
+    "construction_error",
+    "mac_empty",
+    "virtual_wine_cellar",
+    "inventory_only",
+)
 # Only to refuse a foreign object: a count is an int and an int cannot carry identity,
 # so this is hygiene, not privacy.
 _FETCH_MAX_INT = 1_000_000
@@ -5911,6 +6184,43 @@ async def _refresh_command_history(hass: HomeAssistant, entry: ConfigEntry, appl
             await hass.async_add_executor_job(refresh, appliance)
     except Exception:  # noqa: BLE001 - a dump must degrade, never raise
         _LOGGER.debug("Diagnostics debug: command history re-read failed", exc_info=True)
+
+
+async def _air_to_water_extra(
+    hass: HomeAssistant, entry: ConfigEntry, data: Mapping, seen: set[str]
+) -> dict | None:
+    """The extra reads and the raw catalog of an AW (issue #158), None for other types.
+
+    `seen` holds the MACs already read for this file: the cloud can list an appliance
+    as several zones, which are one unit to it. With no client, or with one that fails,
+    the file says what it does not have.
+    """
+    if data.get("type") != APPLIANCE_AW:
+        return None
+    appliance = data.get("appliance")
+    client = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("client")
+    if appliance is None or client is None:
+        return _air_to_water_nothing("no_session")
+    mac = getattr(appliance, "mac_address", None)
+    if mac in seen:
+        return _air_to_water_nothing("read_for_another_zone", "shown_for_another_zone")
+    seen.add(mac)
+
+    async def _ask(method: str) -> dict | None:
+        try:
+            return await hass.async_add_executor_job(getattr(client, method), appliance)
+        except Exception as err:  # noqa: BLE001 - a dump must degrade, never raise
+            _LOGGER.debug(
+                "Diagnostics debug: %s failed: %s", method, type(err).__name__
+            )
+            return None
+
+    extra = _air_to_water_nothing("client_error")
+    if (reads := await _ask("read_air_to_water_sync")) is not None:
+        extra["reads"] = reads
+    if (catalog := await _ask("command_catalog_payload")) is not None:
+        extra["catalog"] = {"state": "available", "catalog": shown_catalog(catalog)}
+    return extra
 
 
 async def _command_catalog(hass: HomeAssistant, entry: ConfigEntry) -> dict:
@@ -6182,6 +6492,200 @@ def _fetch_block(raw: Mapping, counters: Mapping, *, now: datetime) -> dict:
     }
 
 
+# --- Issue #149: unconnected appliances and the wine-cellar probe -----------------
+# The tokens and the serial are duplicated from client/session.py (which imports
+# aiohttp, so it is not imported here) and pinned against it by drift tests, like
+# `_FETCH_SKIP_REASONS` above.
+_UNCONNECTED_REASONS = frozenset({"virtual_wine_cellar", "inventory_only"})
+_VIRTUAL_WINE_CELLAR_SERIAL = "3400477820460000"
+_UNCONNECTED_ROWS_MAX = 8
+_UNCONNECTED_KEYS_MAX = 60
+# The key NAMES of an appliance-list entry are published only when they read like a
+# field name; anything else is a value somebody typed and is dropped. The keys of a
+# cellar response go through `_SHAPE_KNOWN_KEYS` instead.
+_SHAPE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{0,39}")
+_SHAPE_TYPES = frozenset({"null", "bool", "int", "float", "str", "other"})
+_SHAPE_KINDS = _SHAPE_TYPES | {"object", "list"}
+# The response field names a shape may publish: the ones the hOn app reads from
+# `cellar/v1`, duplicated from client/transport/cellar.py:KNOWN_KEYS and pinned
+# against it by a drift test. A key outside it can be a wine's name even when it
+# reads like a field name, so it is counted, never written.
+_SHAPE_KNOWN_KEYS = frozenset({
+    "payload", "data", "wines", "cellars", "bottlesCount", "hasActivities", "total",
+    "quantity", "price", "zone", "favourite", "id", "grape", "country", "type",
+    "title", "createdAt", "bottles",
+})
+_SHAPE_DEPTH = 6
+_SHAPE_KEYS = 40
+_SHAPE_NUMBER_MAX = 1_000_000_000
+_CELLAR_STATES = frozenset({"recorded", "no_cellar", "no_serial", "no_session"})
+_CELLAR_OUTCOMES = frozenset({"ok", "http_error", "unknown", "error"})
+_WINE_LIST_PATHS = frozenset({"payload.wines", "wines", "payload", "root"})
+_WINE_NUMBER_FIELDS = ("quantity", "price", "zone")
+
+
+def _key_names(raw) -> list[str]:
+    """Field names from a list the session built, each re-checked for shape."""
+    if not isinstance(raw, list):
+        return []
+    names = [k for k in raw if type(k) is str and _SHAPE_KEY_RE.fullmatch(k)]
+    return names[:_UNCONNECTED_KEYS_MAX]
+
+
+def _unconnected_row(raw: Mapping) -> dict:
+    """One recognised empty-MAC entry, rebuilt from named fields only."""
+    reason = _closed_token(raw.get("reason"), _UNCONNECTED_REASONS)
+    row = {
+        "reason": reason,
+        "applianceTypeName": _bounded_text(raw.get("applianceTypeName"), 16),
+        "modelName": _bounded_text(raw.get("modelName"), 40),
+        "series": _bounded_text(raw.get("series"), 40),
+        "applianceStatus": _bounded_int(raw.get("applianceStatus"), -1000, 1000),
+        "keys": _key_names(raw.get("keys")),
+        "attribute_keys": _key_names(raw.get("attribute_keys")),
+    }
+    serial = raw.get("serialNumber")
+    if (
+        reason == "virtual_wine_cellar"
+        and type(serial) is str
+        and serial == _VIRTUAL_WINE_CELLAR_SERIAL
+    ):
+        # The literal, not the object received: the value every Virtual Wine Cellar
+        # shares, which identifies the kind of entry and nobody's appliance.
+        row["serialNumber"] = _VIRTUAL_WINE_CELLAR_SERIAL
+    return row
+
+
+def _shape_number(value) -> int | float | None:
+    if type(value) not in (int, float):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value if -_SHAPE_NUMBER_MAX <= value <= _SHAPE_NUMBER_MAX else None
+
+
+def _shape_clean(value, depth: int = 0):
+    """A `cellar.json_shape` result, rebuilt node by node from this module's tokens."""
+    if type(value) is str:
+        return value if value in _SHAPE_TYPES else "other"
+    if not isinstance(value, Mapping) or depth > _SHAPE_DEPTH:
+        return "other"
+    kind = value.get("type")
+    if kind == "object":
+        out: dict = {"type": "object"}
+        if value.get("truncated") is True:
+            out["truncated"] = True
+            return out
+        keys = value.get("keys")
+        clean: dict = {}
+        if isinstance(keys, Mapping):
+            for key, item in keys.items():
+                if len(clean) >= _SHAPE_KEYS:
+                    break
+                if type(key) is str and key in _SHAPE_KNOWN_KEYS:
+                    clean[key] = _shape_clean(item, depth + 1)  # allowlisted names only
+        out["keys"] = clean
+        other = _bounded_int(value.get("other_keys"), 0, _FETCH_MAX_INT)
+        if other:
+            out["other_keys"] = other
+            kinds = value.get("other_types")
+            if isinstance(kinds, Mapping):
+                out["other_types"] = {
+                    kind: count
+                    for kind in sorted(_SHAPE_KINDS)
+                    if (count := _bounded_int(kinds.get(kind), 1, _FETCH_MAX_INT))
+                }
+        return out
+    if kind == "list":
+        out = {"type": "list", "len": _bounded_int(value.get("len"), 0, _FETCH_MAX_INT)}
+        if value.get("truncated") is True:
+            out["truncated"] = True
+        elif "item" in value:
+            out["item"] = _shape_clean(value.get("item"), depth + 1)
+        return out
+    if kind in ("int", "float"):
+        number = _shape_number(value.get("value"))
+        return {"type": kind, "value": number} if number is not None else kind
+    return "other"
+
+
+def _cellar_call(raw) -> dict:
+    """One GET of the probe: outcome, status, label, shape and the wine numbers."""
+    raw = raw if isinstance(raw, Mapping) else {}
+    out: dict = {
+        "outcome": _closed_token(raw.get("outcome"), _CELLAR_OUTCOMES),
+        "status": _bounded_int(raw.get("status"), 100, 599),
+    }
+    code = _label_token(raw.get("code"))
+    if code is not None:
+        out["code"] = code
+    if "shape" in raw:
+        out["shape"] = _shape_clean(raw.get("shape"))
+    if "wines_path" in raw:
+        path = raw.get("wines_path")
+        out["wines_path"] = None if path is None else _closed_token(path, _WINE_LIST_PATHS)
+    if "wines_count" in raw:
+        out["wines_count"] = _bounded_int(raw.get("wines_count"), 0, _FETCH_MAX_INT)
+    first = raw.get("first_wine")
+    if isinstance(first, Mapping):
+        out["first_wine"] = {
+            field: (
+                _shape_number(first.get(field))
+                if _shape_number(first.get(field)) is not None
+                else _closed_token(first.get(field), _SHAPE_TYPES)
+            )
+            for field in _WINE_NUMBER_FIELDS
+            if field in first
+        }
+    return out
+
+
+def _cellar_probe(raw) -> dict:
+    if not isinstance(raw, Mapping):
+        return {"state": "unreadable"}
+    state = _closed_token(raw.get("state"), _CELLAR_STATES)
+    out: dict = {"state": state}
+    if state == "recorded":
+        out["wines"] = _cellar_call(raw.get("wines"))
+        out["bottles_count"] = _cellar_call(raw.get("bottles_count"))
+    return out
+
+
+async def _unconnected_appliances(hass: HomeAssistant, entry: ConfigEntry) -> dict:
+    """The `unconnected_appliances` block (issue #149). Never raises.
+
+    The probe runs only when a Virtual Wine Cellar was recognised, and only here: a
+    diagnostics download is the one moment someone asked to look. It runs on the
+    client's own loop through the executor, like `_refresh_command_history`, and a
+    watchdog expiry or any other failure leaves `cellar_probe.state` "unreadable".
+    """
+    try:
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        client = entry_data.get("client")
+        if client is None:
+            return {"state": "client_absent", "entries": [], "cellar_probe": None}
+        raw = getattr(client, "setup_unconnected", None)
+        raw = raw if isinstance(raw, list) else []
+        entries = [
+            _unconnected_row(record)
+            for record in raw[:_UNCONNECTED_ROWS_MAX]
+            if isinstance(record, Mapping)
+        ]
+        probe = None
+        if any(row["reason"] == "virtual_wine_cellar" for row in entries):
+            prober = getattr(client, "probe_wine_cellar_sync", None)
+            if callable(prober):
+                try:
+                    probe = _cellar_probe(await hass.async_add_executor_job(prober))
+                except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+                    _LOGGER.debug("Diagnostics debug: wine cellar probe failed")
+                    probe = {"state": "unreadable"}
+        return {"state": "recorded", "entries": entries, "cellar_probe": probe}
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: unconnected appliances unreadable")
+        return {"state": "unreadable", "entries": [], "cellar_probe": None}
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict:
@@ -6208,6 +6712,7 @@ async def async_get_config_entry_diagnostics(
     )
 
     appliances: list[dict] = []
+    air_to_water_seen: set[str] = set()
     for appliance_id, data in coord_data.items():
         if isinstance(data, Mapping):
             await _refresh_command_history(hass, entry, data.get("appliance"))
@@ -6219,6 +6724,9 @@ async def async_get_config_entry_diagnostics(
                     now=now,
                     energy_counters=_energy_store(coordinator, appliance_id),
                     option_sources=_option_sources_store(coordinator, appliance_id),
+                    air_to_water=await _air_to_water_extra(
+                        hass, entry, data, air_to_water_seen
+                    ),
                 )
             )
 
@@ -6267,6 +6775,13 @@ async def async_get_config_entry_diagnostics(
         # tokens, range-checked ints and a validated instant, so like `last_poll` it is
         # leak-proof by construction and skips _redact.
         "last_fetch": _last_fetch(hass, entry, now=now),
+        # Issue #149: the empty-MAC entries setup recognised as appliances with no
+        # connectivity (the Virtual Wine Cellar, inventory-only fridges), which
+        # `last_fetch.skipped` can only count. Named fields and key names, each
+        # validated here; plus, for a Virtual Wine Cellar, one read-only look at the
+        # shape of its bottle inventory. Built from this module's own literals and
+        # bounded values, so like the keys above it skips _redact.
+        "unconnected_appliances": await _unconnected_appliances(hass, entry),
         # Identity-free health for the schema that controls entity discovery. Read on
         # the native client loop through HA's executor and rebuilt from diagnostics'
         # own literals, so even a hostile/older producer cannot add a key or echo a
@@ -6376,5 +6891,6 @@ async def async_get_device_diagnostics(
             now=now,
             energy_counters=_energy_store(coordinator, appliance_id),
             option_sources=_option_sources_store(coordinator, appliance_id),
+            air_to_water=await _air_to_water_extra(hass, entry, data, set()),
         ),
     }

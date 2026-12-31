@@ -26,7 +26,11 @@ from tests.contract_fixtures import load_contract_cases
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _EXPECTED_LEGACY_CALL_EDGES = {
+    # The AC power off goes out as the app's `stopProgram`, `onOffStatus` with the key
+    # beep alone (`send_exact`, issue #160), not a dispatcher patch: the dispatcher
+    # would put back every mandatory parameter, all 43 of them on that command.
     "ac_command.py": {
+        "async_send_ac_stop._do_send": ("client.run_command_sync->_inner",),
         "async_send_settings": ("async_send_command",),
     },
     "button.py": {
@@ -35,9 +39,8 @@ _EXPECTED_LEGACY_CALL_EDGES = {
         ),
         "HonProgramCommandButton.async_press._do._inner": ("command.send",),
     },
-    "climate.py": {
-        "HaierClimateEntity.async_set_hvac_mode": ("async_send_command",),
-    },
+    # NO legacy edge left in climate.py: its power off is `ac_command.async_send_ac_stop`.
+    "climate.py": {},
     # NO legacy edge left in fan.py, and the empty dict is the assertion. Both fans
     # in this module now dispatch: the purifier always did, and the cooker hood's
     # last legacy leg -- a full-command `stopProgram` for the fan's off -- is gone,
@@ -71,6 +74,12 @@ _EXPECTED_LEGACY_CALL_EDGES = {
         "HonWashingMachinePauseSwitch._send_pause_command._do._inner": (
             "command.send",
         ),
+    },
+    # A wine cellar zone start goes out from the programme's own category with the
+    # zone's pair alone (`category.send_parameters`), as the app's body does; it is not
+    # a dispatcher patch because that would put the `program` selector on the wire.
+    "wine_cellar.py": {
+        "async_send_zone_program._do": ("client.run_command_sync->_inner",),
     },
 }
 
@@ -2065,9 +2074,9 @@ def test_mixed_platform_legacy_classes_keep_the_legacy_sender() -> None:
         for forbidden in _FORBIDDEN_DISPATCH_SYMBOLS:
             assert forbidden not in source, f"{entity_class.__name__}: {forbidden}"
 
-    # Classes serving BOTH families at once: the air conditioner and the wine
-    # cooler (and the fridge/oven setpoints) need the whole `settings` group on the
-    # wire, the cooker hood must never send it, and one description field picks the
+    # Classes serving BOTH families at once: the air conditioner (and the fridge/oven
+    # setpoints) need the whole `settings` group on the wire, the cooker hood and the
+    # wine cooler's light must never send it, and one description field picks the
     # channel. Both senders therefore have to survive in the source, and losing
     # EITHER is a regression -- dropping the legacy one would silently make every
     # AC toggle sparse, dropping the dispatcher one would put the hood's clock back

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Connectez-vous avec votre compte hOn",
-        "description": "Saisissez vos identifiants de l'application Haier hOn. Le même email et mot de passe que vous utilisez sur l'application mobile.\n\n⚠️ Cette intégration est non officielle et utilise l'API hOn sans autorisation de Haier.",
+        "description": "Saisissez vos identifiants de l'application Haier hOn. Le même email et mot de passe que vous utilisez sur l'application mobile.\n\nCette intégration est non officielle et utilise l'API hOn sans autorisation de Haier.",
         "data": {
           "email": "Email",
           "password": "Mot de passe",
@@ -145,6 +145,21 @@
     }
   },
   "entity": {
+    "event": {
+      "laundry_cycle": {
+        "name": "Cycle",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Programme terminé",
+              "care_started": "Phase d'entretien commencée",
+              "care_finished": "Phase d'entretien terminée",
+              "cycle_ended": "Cycle terminé"
+            }
+          }
+        }
+      }
+    },
     "sensor": {
       "state": {
         "name": "État",
@@ -159,7 +174,7 @@
           "finished": "Terminé",
           "test": "Test",
           "stopped": "Arrêté",
-          "keep_fresh": "Maintien au frais"
+          "keep_fresh": "Keep Fresh"
         }
       },
       "remaining_time": {
@@ -274,6 +289,9 @@
       "ac_total_energy": {
         "name": "Énergie totale du climatiseur"
       },
+      "ac_power": {
+        "name": "Puissance du climatiseur"
+      },
       "pm25": {
         "name": "PM2.5"
       },
@@ -298,6 +316,15 @@
       "water_hardness": {
         "name": "Dureté de l'eau"
       },
+      "eco_index": {
+        "name": "Indice éco"
+      },
+      "water_efficiency": {
+        "name": "Efficacité en eau"
+      },
+      "water_saving": {
+        "name": "Économie d'eau"
+      },
       "current_wash_cycle": {
         "name": "Cycle actuel"
       },
@@ -312,6 +339,12 @@
       },
       "softener_weight": {
         "name": "Adoucissant distribué"
+      },
+      "liquid_detergent_dose": {
+        "name": "Dose de lessive liquide"
+      },
+      "powder_detergent_dose": {
+        "name": "Dose de lessive en poudre"
       },
       "estimated_weight": {
         "name": "Poids estimé"
@@ -366,6 +399,9 @@
       },
       "probe_temp_2": {
         "name": "Température sonde 2"
+      },
+      "probe_target_temp_1": {
+        "name": "Température cible sonde 1"
       },
       "salt_level": {
         "name": "Niveau de sel",
@@ -445,7 +481,7 @@
           "finished": "Terminé",
           "test": "Test",
           "stopped": "Arrêté",
-          "keep_fresh": "Maintien au frais"
+          "keep_fresh": "Keep Fresh"
         }
       },
       "vacuum_state": {
@@ -483,6 +519,40 @@
       },
       "hot_water_available": {
         "name": "Eau chaude disponible"
+      },
+      "zone1_water_temp": {
+        "name": "Température de l'eau zone 1"
+      },
+      "zone1_water_target": {
+        "name": "Température cible de l'eau zone 1"
+      },
+      "dhw_temp": {
+        "name": "Température de l'eau chaude sanitaire"
+      },
+      "dhw_target_temp": {
+        "name": "Température cible de l'eau chaude sanitaire"
+      },
+      "air_to_water_mode": {
+        "name": "Mode sélectionné",
+        "state": {
+          "auto": "Auto",
+          "cool": "Refroidissement",
+          "heat": "Chauffage",
+          "dhw": "Eau chaude",
+          "pool": "Piscine",
+          "heat_pool": "Chauffage + piscine",
+          "auto_dhw": "Auto + eau chaude",
+          "cool_dhw": "Refroidissement + eau chaude",
+          "heat_dhw": "Chauffage + eau chaude"
+        }
+      },
+      "air_to_water_operation": {
+        "name": "Fonctionnement actuel",
+        "state": {
+          "stopped": "Arrêté",
+          "cool": "Refroidissement",
+          "heat": "Chauffage"
+        }
       },
       "heat_pump_mode": {
         "name": "Mode",
@@ -689,6 +759,24 @@
       "child_lock": {
         "name": "Verrouillage enfant"
       },
+      "powered_on": {
+        "name": "Allumé"
+      },
+      "fast_dhw": {
+        "name": "Eau chaude rapide"
+      },
+      "turbo_active": {
+        "name": "Turbo actif"
+      },
+      "quiet_active": {
+        "name": "Silencieux actif"
+      },
+      "electric_heater_1": {
+        "name": "Résistance électrique 1"
+      },
+      "electric_heater_2": {
+        "name": "Résistance électrique 2"
+      },
       "compressor_heating": {
         "name": "Chauffage par compresseur"
       },
@@ -710,6 +798,9 @@
       "dry_clean_needed": {
         "name": "Nettoyage du condenseur requis"
       },
+      "water_tank_full": {
+        "name": "Réservoir d'eau plein"
+      },
       "connectivity": {
         "name": "Connectivité"
       },
@@ -718,6 +809,9 @@
       },
       "preheat": {
         "name": "Préchauffage"
+      },
+      "probe_connected_1": {
+        "name": "Sonde 1 connectée"
       },
       "extra_dry": {
         "name": "Extra sec en cours"
@@ -731,8 +825,11 @@
       "eco_express": {
         "name": "Eco express en cours"
       },
+      "add_dish": {
+        "name": "Ajout de vaisselle possible"
+      },
       "keep_fresh": {
-        "name": "Maintien au frais"
+        "name": "Keep Fresh"
       },
       "night_wash": {
         "name": "Lavage nocturne"
@@ -771,10 +868,10 @@
         "name": "Économie d'énergie"
       },
       "quick_cool": {
-        "name": "Super froid (lecture)"
+        "name": "Super Cool (lecture)"
       },
       "quick_freeze": {
-        "name": "Super congélation (lecture)"
+        "name": "Super Freeze (lecture)"
       },
       "auto_set": {
         "name": "Réglage automatique (lecture)"
@@ -923,10 +1020,13 @@
         "name": "Mode nuit"
       },
       "mute": {
-        "name": "Muet"
+        "name": "Mode silencieux"
       },
       "eco": {
-        "name": "Éco"
+        "name": "Bip des touches"
+      },
+      "eco_mode": {
+        "name": "Mode Eco"
       },
       "rapid": {
         "name": "Rapide"
@@ -1019,10 +1119,13 @@
         "name": "Rotation du tambour"
       },
       "permanent_press": {
-        "name": "Maintien au frais"
+        "name": "Keep Fresh"
       },
       "anti_crease_time": {
         "name": "Temps anti-plis"
+      },
+      "best_ironing": {
+        "name": "Repasser Mieux"
       },
       "pause": {
         "name": "Pause"
@@ -1043,10 +1146,10 @@
         "name": "Réglage automatique"
       },
       "super_cool": {
-        "name": "Super froid"
+        "name": "Super Cool"
       },
       "super_freeze": {
-        "name": "Super congélation"
+        "name": "Super Freeze"
       },
       "holiday_mode": {
         "name": "Mode vacances"
@@ -1144,8 +1247,8 @@
         "state": {
           "off": "Désactivé",
           "holiday": "Vacances",
-          "super_cool": "Super froid",
-          "super_freeze": "Super congélation",
+          "super_cool": "Super Cool",
+          "super_freeze": "Super Freeze",
           "auto_set": "Réglage automatique",
           "quick_cool": "Refroidissement rapide",
           "zero_fresh": "Zéro degré",
@@ -1167,6 +1270,15 @@
           "fruit_and_veg": "Fruits et légumes"
         }
       },
+      "wine_program": {
+        "name": "Programme"
+      },
+      "wine_program_zone2": {
+        "name": "Programme zone 2"
+      },
+      "wine_program_zone3": {
+        "name": "Programme zone 3"
+      },
       "spin_speed": {
         "name": "Vitesse d'essorage"
       },
@@ -1182,7 +1294,45 @@
           "hang_dry": "Prêt à suspendre",
           "smart_dry": "Séchage intelligent",
           "wool_dry": "Séchage laine",
-          "ready_to_wear": "Prêt à porter"
+          "ready_to_wear": "Prêt à porter",
+          "no_dry": "Sans séchage"
+        }
+      },
+      "dry_time": {
+        "name": "Temps de séchage",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
         }
       },
       "temp_level": {
@@ -1249,12 +1399,15 @@
       "fan_direction_vertical": {
         "name": "Direction verticale du ventilateur",
         "state": {
+          "1": "Plafond",
           "position_2": "Position 2",
+          "3": "Sol",
           "position_4": "Position 4",
-          "position_5": "Position 5",
+          "position_5": "Boost",
           "position_6": "Position 6",
           "position_7": "Position 7",
-          "swing": "Balayage"
+          "swing": "Balayage",
+          "9": "Enveloppant"
         }
       },
       "fan_direction_horizontal": {
@@ -1377,6 +1530,9 @@
     "hpwh_boost_at_target": {
       "message": "Le boost ne peut pas démarrer : l'eau est déjà à la température définie."
     },
+    "hpwh_fahrenheit_unit": {
+      "message": "La température n'a pas été envoyée : le chauffe-eau est réglé en Fahrenheit, ce qui n'est pas encore pris en charge. Réglez-le en Celsius sur son panneau ou utilisez l'application hOn."
+    },
     "hpwh_set_temperature_operation_mode": {
       "message": "Définissez le mode avec set_operation_mode, puis la température."
     },
@@ -1395,11 +1551,20 @@
     "invalid_setpoint": {
       "message": "La valeur {value} n'est pas autorisée (autorisées : {allowed})."
     },
+    "wine_temperature_no_program": {
+      "message": "Aucun programme de cette zone n'accepte {value} °C (acceptées : {allowed}). Rien n'a été envoyé."
+    },
     "program_not_found": {
       "message": "Le programme \"{program}\" n'a pas été trouvé."
     },
     "program_not_supported": {
       "message": "Le programme \"{program}\" n'est pas pris en charge par cet appareil."
+    },
+    "remote_control_off": {
+      "message": "Le contrôle à distance est désactivé sur l'appareil : activez-le depuis le panneau de l'appareil pour lancer un programme depuis Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "Le mode \"{mode}\" n'est pas pris en charge par cet appareil."
     },
     "setpoint_cleared_modes": {
       "message": "L'appareil choisissait cette température, les modes actifs ont donc été désactivés. Définissez à nouveau la température."
@@ -1411,10 +1576,10 @@
       "message": "Le purificateur doit être confirmé en fonctionnement pour changer ce réglage."
     },
     "refresh_after_command_failed": {
-      "message": "Actualisation après l'échec de la commande."
+      "message": "L'actualisation après la commande a échoué."
     },
     "refresh_after_command_failed_error": {
-      "message": "Actualisation après l'échec de la commande : {error}"
+      "message": "L'actualisation après la commande a échoué : {error}"
     },
     "swing_not_supported": {
       "message": "Cet appareil ne prend pas en charge le balayage vertical."
@@ -1460,9 +1625,20 @@
     }
   },
   "issues": {
+    "inventory_changed": {
+      "title": "Les appareils de votre compte hOn ont changé",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Recharger l'intégration",
+            "description": "Depuis le dernier chargement de l'intégration, la liste des appareils de votre compte hOn a changé : {added} ajoutés, {removed} retirés, {updated} avec un nouveau firmware ou une nouvelle série.\n\nValidez pour recharger l'intégration et prendre en compte le changement. D'ici là, les appareils retirés du compte ne sont plus interrogés et apparaissent indisponibles. Cet avis disparaît aussi de lui-même si la liste redevient comme avant."
+          }
+        }
+      }
+    },
     "ref_program_select_replaced": {
       "title": "La liste déroulante des programmes du réfrigérateur a été remplacée",
-      "description": "La liste déroulante unique des programmes de votre réfrigérateur (`select.…_ref_program`) a été supprimée, car l'appareil ne fonctionne pas ainsi : Super froid, Super congélation, Réglage automatique et Vacances sont quatre réglages indépendants qui peuvent fonctionner en même temps, et désactiver l'un désactivait auparavant les trois autres avec lui.\n\nCe sont maintenant quatre interrupteurs. Le tiroir My Zone a son propre sélecteur de mode, et chaque préréglage téléchargé dispose d'un bouton qui l'envoie.\n\n**Toute automatisation ou script qui appelait `select.select_option` sur l'ancienne entité doit être mis à jour.** Cela ne signalera aucune erreur : Home Assistant répond à un appel vers une entité qui n'existe plus par un avertissement dans le journal et un appel de service réussi, donc l'automatisation continue de s'exécuter sans rien faire.\n\nFermez cet avis une fois vérifié."
+      "description": "La liste déroulante unique des programmes de votre réfrigérateur (`select.…_ref_program`) a été supprimée, car l'appareil ne fonctionne pas ainsi : Super Cool, Super Freeze, Réglage automatique et Vacances sont quatre réglages indépendants qui peuvent fonctionner en même temps, et désactiver l'un désactivait auparavant les trois autres avec lui.\n\nCe sont maintenant quatre interrupteurs. Le tiroir My Zone a son propre sélecteur de mode, et chaque préréglage téléchargé dispose d'un bouton qui l'envoie.\n\n**Toute automatisation ou script qui appelait `select.select_option` sur l'ancienne entité doit être mis à jour.** Cela ne signalera aucune erreur : Home Assistant répond à un appel vers une entité qui n'existe plus par un avertissement dans le journal et un appel de service réussi, donc l'automatisation continue de s'exécuter sans rien faire.\n\nFermez cet avis une fois vérifié."
     }
   }
 }

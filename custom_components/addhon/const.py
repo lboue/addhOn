@@ -4,9 +4,12 @@
 """Constants for the Haier hOn Extended integration."""
 
 DOMAIN = "addhon"
+# The Repairs notice of a changed appliance list, one per entry: prefix + entry_id
+# (__init__._start_inventory_watch, repairs.py).
+INVENTORY_ISSUE_PREFIX = "inventory_changed_"
 
 # Supported platforms
-PLATFORMS = ["climate", "sensor", "binary_sensor", "switch", "select", "button", "number", "fan", "water_heater", "date", "time"]
+PLATFORMS = ["climate", "sensor", "binary_sensor", "switch", "select", "button", "number", "fan", "water_heater", "date", "time", "event"]
 
 # Update interval in seconds
 # NOTE: the initial setup + first fetch takes ~22s on a slow cloud.
@@ -41,6 +44,7 @@ APPLIANCE_HO  = "HO"      # Hood
 APPLIANCE_KT  = "KT"      # Coffee machine / kettle
 APPLIANCE_WH  = "WH"      # Water heater
 APPLIANCE_HW  = "HW"      # Heat-pump water heater (the app's HPWH, issue #113)
+APPLIANCE_AW  = "AW"      # Air-to-water heat pump (the app's ATW, issue #158)
 APPLIANCE_RVC = "RVC"     # Robot vacuum cleaner
 
 # The types whose `startProgram` carries a CATALOGUE of programmes: a program select,
@@ -129,6 +133,45 @@ DIVERTER_LEVEL_LABELS = {"0": "off", "1": "upper", "2": "lower", "6": "both"}
 # Unselectable dryLevel sentinels (hasDryLevelValue returns false for ''/'0'/'11'):
 # dropped from the select options so they never appear as a choice.
 DRY_LEVEL_SENTINELS = ("", "0", "11")
+# A washer-dryer keeps "0" as a choice (issue #150): it is how a W+D programme starts
+# wash-only. The app reaches it from its W tab or with the drying drawer off, and both
+# send `dryLevel '0'` with `dryTime '0'` (apk2 decomp.txt:1363091-1363107; old screen
+# @4277166). It is offered only where the programme's own schema lists 0.
+DRY_LEVEL_SENTINELS_WD = ("", "11")
+DRY_LEVEL_LABELS_WD = {"0": "no_dry", **DRY_LEVEL_LABELS_WM}
+# Drying time of a tumble dryer, in minutes (issue #142). A CHG dryer's `dryTime` is an
+# index the app labels from a fixed table, `dryTimeOptions` TD (apk2 decomp.txt:996651-996752).
+DRY_TIME_LABELS_TD = {
+    "1": "30",
+    "2": "45",
+    "3": "59",
+    "4": "70",
+    "5": "80",
+    "6": "90",
+    "7": "100",
+    "8": "110",
+    "9": "120",
+    "10": "130",
+    "11": "140",
+    "12": "150",
+    "13": "160",
+    "14": "170",
+    "15": "180",
+    "16": "190",
+    "17": "200",
+    "18": "210",
+    "19": "220",
+}
+# A Haier HQD dryer's timer is `dryTimeMM` itself, in minutes: the values its programmes
+# offer in hon-test-data (td_1005/1009/1014/1015), and the CHG minutes above, so both
+# selects share one set of state labels. A value outside it shows as the raw number.
+DRY_TIME_MINUTE_LABELS = {
+    minutes: minutes
+    for minutes in sorted(
+        {*DRY_TIME_LABELS_TD.values(), "10", "15", "20", "25", "35", "40", "50", "55", "60", "75", "95", "105", "135"},
+        key=int,
+    )
+}
 
 # Service to change at runtime the log level of the realtime MQTT channel. By
 # default the reconnection-attempt noise is silenced (see logging_utils); this
@@ -185,6 +228,10 @@ CONF_ENABLE_EXPERIMENTAL = "enable_experimental"
 # Temporary config-flow field. It enables one bounded sign-in trace and is stripped
 # before credentials are validated or persisted.
 CONF_AUTH_DIAGNOSTICS = "auth_diagnostics"
+# Entry data: which sign-in the entry uses ("salesforce" when absent, or "ciam";
+# client/transport/values.py). New entries and reauths write "ciam" (decision of
+# 2026-12-01); entries without the key stay on Salesforce.
+CONF_AUTH_BACKEND = "auth_backend"
 
 # --- Air conditioner attributes -----------------------------------------------
 # Confirmed from the diagnostics of the AS35PBPHRA-PRE device
@@ -226,6 +273,7 @@ AC_SWING_MODE_OFF    = "off"
 AC_ATTR_ON_OFF       = "settings.onOffStatus"
 AC_ATTR_COMPRESSOR_FREQ = "compressorFrequency"
 AC_ATTR_TOTAL_ENERGY = "totalElectricityUsed"
+AC_ATTR_POWER = "acInput"                 # Power drawn right now (W), #147
 # Air quality (direct attributes, confirmed on Roberto's AC)
 AC_ATTR_PM25        = "pm2p5ValueIndoor"   # Indoor PM2.5 (µg/m³)
 AC_ATTR_CO2         = "co2ValueIndoor"     # Indoor CO2 (ppm)
@@ -283,7 +331,12 @@ AC_PROGRAM_SIMPLE_START = "iot_simple_start"
 # value. The app's own label fns (verified against the decompiled control flow):
 #   VERTICAL  (getVerticalFanDirectionLabel, decomp.txt:2533064-2533104):
 #       8         -> VERTICAL_SWING ; 2,4,5,6,7 -> VERTICAL_FIXED (angles)
-#       1,3       -> HEALTH_AIR_FLOW (not in the setter enum on any observed model)
+#       1,3       -> HEALTH_AIR_FLOW (in the setter enum of the AS35SBBHRA-MB,
+#                    AS50SDBHRA-MB and AS25SBBHRA-MB, enum 1-8, issue #147 dumps)
+# App 2.33.5 names four vertical positions, "Smart Air Flow" (apk3 decomp.txt:1025686-
+# 1025716): 1 ceiling, 3 carpet, 5 boost, 9 surround (9 is in no dump yet). Only the
+# translated text carries the names: the options stay "1", "3", "9" and "position_5",
+# which automations use.
 #   HORIZONTAL (getHorizontalFanDirectionLabel, decomp.txt:2532971-2532976):
 #       7         -> HORIZONTAL_SWING ; any other (0,3,4,5,6) -> HORIZONTAL_FIXED
 # So the single swing value is 8 on the vertical axis and 7 on the horizontal axis; every
@@ -303,12 +356,15 @@ AC_PROGRAM_SIMPLE_START = "iot_simple_start"
 # SEPARATE translation_keys so the overlapping numbers 4/5/6/7 -- and each axis' own "swing"
 # key -- live in disjoint state blocks and never collide.
 FAN_DIR_V_LABELS = {
+    "1": "1",
     "2": "position_2",
+    "3": "3",
     "4": "position_4",
     "5": "position_5",
     "6": "position_6",
     "7": "position_7",
     "8": "swing",
+    "9": "9",
 }
 FAN_DIR_H_LABELS = {
     "0": "position_0",
@@ -400,6 +456,7 @@ WASHING_PHASE_MAP = {
     "16": "washing",
     "20": "rotation_start",
     "24": "refresh",
+    "29": "rotation_start",
 }
 # Washers and washer-dryers on the HQD platform (#112). The app reads a table of its own
 # there, `prPhaseToWashingPhaseSuperDrum` (apk2 decomp.txt:1003829-1003905, chosen by
@@ -432,6 +489,8 @@ WASHING_PHASE_MAP_HQD = {
     "25": "washing",
     "26": "heating",
     "27": "washing",
+    "29": "rotation_start",
+    "30": "weighing",
 }
 TUMBLE_DRYER_PHASE_MAP = {
     "0": "ready",
@@ -439,8 +498,8 @@ TUMBLE_DRYER_PHASE_MAP = {
     "2": "drying",
     "3": "cooling",
     "13": "cooling",
-    "14": "heating",
-    "15": "heating",
+    "14": "drying",
+    "15": "drying",
     "16": "cooling",
     "18": "rotation",
     "19": "drying",

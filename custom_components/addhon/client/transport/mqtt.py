@@ -63,6 +63,14 @@ _LOGGER = logging.getLogger(__name__)
 
 _WATCHDOG_INTERVAL = 5  # seconds
 _SUBSCRIBE_TIMEOUT = 10  # seconds
+# MQTT 5 SUBACK reason codes from 128 up refuse the subscription. awscrt does not turn
+# them into an error: it resolves the subscribe future with the SUBACK whenever one
+# arrives (awscrt 0.38.3, `s_on_subscribe_complete_fn` and `Client.subscribe`).
+_SUBACK_REFUSED = 128
+# How many times one connection asks for a refused topic before leaving it until the
+# next one, as app 2.33.5 does (`subscribeInBatches`: attempts 1 to 3, apk3
+# decomp.txt:785684-785693 and 786633-786896; a new `connect` starts over, 785850).
+_SUBACK_ATTEMPTS = 3
 # Consecutive down ticks before the watchdog forces a full client rebuild. awscrt's
 # mqtt5 client auto-reconnects on its own (with backoff); rebuilding every tick would
 # tear that down and re-hit the AWS authorizer-token endpoint each cycle. Waiting for
@@ -109,8 +117,25 @@ def _utc_now() -> str:
 # rebuild path, so the in-place re-subscribe loops forever and NEVER refreshes the AWS
 # token / tears down the dead client (only _start() does that). Hitting the cap routes
 # to a full rebuild PROMPTLY -- skipping the _RECONNECT_AFTER_FAILED_TICKS grace wait,
-# since this connection is already known dead. Reset to 0 on ANY successful subscribe.
+# since this connection is already known dead. Reset to 0 on ANY successful subscribe,
+# and after a pass where the broker only refused: it answered, so it is not dead.
 _MAX_RESUBSCRIBE_FAILURES = 3
+
+# MQTT 5 CONNACK reason codes that refuse the credentials themselves: 0x86 Bad User
+# Name or Password and 0x87 Not authorized. On the custom authorizer they mean the
+# token the client was signed with is no longer accepted, and every auto-reconnect of
+# awscrt presents that same token again; only a refresh and a rebuild can recover.
+_AUTH_REFUSED_REASON_CODES = frozenset({0x86, 0x87})
+
+
+def _refuses_credentials(data: Any) -> bool:
+    """A connection failure whose CONNACK refused the token (see above)."""
+    connack = getattr(data, "connack_packet", None)
+    code = getattr(connack, "reason_code", None)
+    try:
+        return int(code) in _AUTH_REFUSED_REASON_CODES
+    except (TypeError, ValueError):
+        return False
 
 # Only operational failures are allowed to make the initial MQTT connection
 # polling-only while the watchdog retries. UNKNOWN is deliberately absent: an
@@ -129,6 +154,10 @@ _RETRYABLE_STARTUP_CODES = frozenset(
         DECODE_ERROR,
     }
 )
+
+
+class SubscribeRefused(RuntimeError):
+    """The broker answered the SUBSCRIBE and refused the topic."""
 
 
 class MqttStartupUnavailable(HonCodedError):
@@ -221,11 +250,22 @@ class NativeMqttClient:
         # transport alive -> keep retrying the missing, do NOT rebuild) from "dead
         # connection" (no topic subscribes at all -> escalate to a full rebuild).
         self._subscribed_topics_set: set[str] = set()
+        # {topic: SUBACK refusals} of the current connection. A topic at
+        # `_SUBACK_ATTEMPTS` is no longer missing. Rebound, like the set above,
+        # wherever the connection and its subscriptions are lost.
+        self._refusals: dict[str, int] = {}
         # Bumped on every _start(): the state-mutating lifecycle callbacks are bound
         # to the generation of the client that registered them, so a late event from a
         # client we already stopped cannot flip self._connection on the new one (awscrt
         # stop() is asynchronous). See _is_stale_generation.
         self._generation = 0
+        # The connection's token generation the current client was signed with, and,
+        # once the broker refused that token, the generation it refused: the next
+        # rebuild refreshes it first (`_start`). The refresh is the connection's own
+        # single-flighted recovery, so a REST request that already rotated the tokens
+        # is not repeated.
+        self._token_generation: int | None = None
+        self._refused_generation: int | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         # The loop `create()` ran on, the session's own, where the reads a push asks for
         # are run (a push arrives on an awscrt thread); and the read pending or running
@@ -324,6 +364,7 @@ class NativeMqttClient:
         client, self._client = self._client, None
         self._connection = False
         self._subscribed_topics_set = set()
+        self._refusals = {}
         if client is None:
             return
         # Invalidate callbacks BEFORE stop(): awscrt shutdown is asynchronous and can
@@ -368,6 +409,10 @@ class NativeMqttClient:
         edge = edge_of(before) if callable(edge_of) else None
         if edge is None:
             return
+        if edge == "end" and callable(ask := getattr(appliance, "ask_statistics", None)):
+            # The counters move at the end of a cycle: the next poll reads them
+            # instead of waiting for their 10-minute turn (B7-1).
+            ask()
         with self._reads_lock:
             self._schedule_cycle_read(appliance, edge)
 
@@ -488,7 +533,13 @@ class NativeMqttClient:
         # half-emptied set. The generation guard above already prevents a late event
         # from an old client clearing it.
         self._subscribed_topics_set = set()
+        self._refusals = {}
         _LOGGER.info("Lifecycle Connection Failure: %s", data)
+        if _refuses_credentials(data):
+            # The watchdog rebuilds on its next tick, without the grace left to the
+            # auto-reconnect: that one would only present the refused token again.
+            self._refused_generation = self._token_generation
+            _LOGGER.info("MQTT: connection refused as unauthorized, refreshing the token")
 
     def _on_link_dropped(
         self, data: "mqtt5.LifecycleDisconnectData", generation: int
@@ -499,6 +550,7 @@ class NativeMqttClient:
         # See _on_link_failed: a disconnect drops subscriptions, so
         # the watchdog must re-establish them after the auto-reconnect. Rebind (atomic).
         self._subscribed_topics_set = set()
+        self._refusals = {}
         _LOGGER.info("Lifecycle Disconnection: %s", data)
 
     def _on_message(self, data: "mqtt5.PublishReceivedData") -> None:
@@ -534,21 +586,21 @@ class NativeMqttClient:
         # would be muted and would mask real engine bugs) and drop just this message.
         # State is reconciled at the next HTTP poll, so skipping is safe and idempotent.
         try:
-            # Defensive: appliance not found for this topic -> exit.
-            appliance = next(
-                (a for a in self._appliances if topic in _subscribed_topics(a)),
-                None,
-            )
-            if appliance is None:
+            # Every appliance subscribed to the topic takes the push. The zone clones of a
+            # multi-zone appliance are built from the same list entry, so they share its
+            # topics with the base device (client/session.py), each with its own shadow:
+            # the first match alone left the others, the base among them, to the poll.
+            appliances = [a for a in self._appliances if topic in _subscribed_topics(a)]
+            if not appliances:
                 _LOGGER.debug(
                     "MQTT: topic with no matching appliance: %s", redact_topic(topic)
                 )
                 return
             if topic and topic.startswith("$aws/events/presence/"):
                 # AWS-IoT SESSION presence of OUR MQTT client (clientId-scoped; payload
-                # carries clientId/sessionIdentifier/principalIdentifier). It is matched to
-                # whichever single appliance subscribes the topic but says NOTHING about
-                # that appliance's connectivity. It must NOT arm (connected) NOR clear
+                # carries clientId/sessionIdentifier/principalIdentifier). It is matched to the
+                # appliances that subscribe the topic but says NOTHING about any
+                # appliance's connectivity. It must NOT arm (connected) NOR clear
                 # (disconnected) the appliance's stale-disconnect protection: our client
                 # reconnects/drops on its own schedule, so arming would pin a genuinely
                 # offline appliance online on every reconnect, and clearing would knock a
@@ -565,134 +617,22 @@ class NativeMqttClient:
                 # spurious HA state update and echo the session payload for every client
                 # (re)connect/disconnect.
                 return
-            elif topic and "appliancestatus" in topic:
-                # Realtime traffic is authoritative connectivity evidence (the hOn app
-                # trusts it): mark the appliance connected and remember WHEN, using the
-                # cloud-stamped payload `timestamp` (skew-free vs lastConnEvent), BEFORE
-                # parsing parameters so the liveness is recorded even if a later param is
-                # dirty. mark_realtime_seen is positive-only and never raises.
-                appliance.mark_realtime_seen(payload.get("timestamp"))
-                # The cycle's state before this push: a move into or out of a cycle
-                # asks for a read of the context (see `_ask_cycle_read`).
-                mode_before = getattr(appliance, "mach_mode", None)
-                params = appliance.attributes.get("parameters", {})
-                raw_params = payload.get("parameters")
-                if not isinstance(raw_params, list):
-                    # The cloud may send parameters as null or a non-list; treat as
-                    # empty (dirty data, DEBUG not WARNING) instead of letting it drop
-                    # the whole message at the broad except below.
-                    if raw_params is not None:
-                        _LOGGER.debug(
-                            "MQTT: appliancestatus parameters not a list (%s), skipping",
-                            type(raw_params).__name__,
-                        )
-                    raw_params = []
-                observed_values: dict[str, object] = {}
-                # Every row of this push, for the cycle log of the followed types (issue
-                # #138): held before and after, whether the shield of our own write
-                # refused it, and the keys the shadow does not hold yet.
-                log = getattr(appliance, "cycle_log", None)
-                rows: list[ShadowRow] = []
-                unseeded: list[str] = []
-                for parameter in raw_params:
-                    # Skip a single malformed element (e.g. a null in the list) so the
-                    # valid parameters in the same batch are still applied (and notify
-                    # still fires), instead of dropping the entire message.
-                    if not isinstance(parameter, dict):
-                        # Log only the TYPE, never the value (CR#4): a malformed element
-                        # is a raw cloud-controlled scalar; a bare MAC/serial would
-                        # bypass redaction (redact_identity is key-based, a pass-through
-                        # for a scalar). Mirrors the non-object-payload / not-a-list
-                        # branches above. The value is not diagnostically useful anyway.
-                        _LOGGER.debug(
-                            "MQTT: skipping non-dict parameter element: type=%s",
-                            type(parameter).__name__,
-                        )
-                        continue
-                    name = parameter.get("parName")
-                    if isinstance(name, str) and "parValue" in parameter:
-                        observed_values[name] = parameter["parValue"]
-                    # A parName the shadow does not hold yet is created from the push,
-                    # as the app's shadow does (issue #138): the engine builds it
-                    # (`adopt_pushed_parameter`), so this module stays clear of
-                    # HonAttribute. A double without that method keeps the old way: the
-                    # name waits for the next HTTP poll and the cycle log lists it.
-                    if name not in params and isinstance(name, str):
-                        adopt = getattr(appliance, "adopt_pushed_parameter", None)
-                        if callable(adopt):
-                            held = adopt(name, parameter)
-                            params[name] = held
-                            if log is not None:
-                                rows.append(ShadowRow(name, None, value_text(held), True, new=True))
-                            continue
-                    if name in params:
-                        held = params[name]
-                        # `value_text`, never `str()`: a value the cloud sent as null or
-                        # a number makes `HonAttribute.__str__` raise, and the push must
-                        # still apply.
-                        before = value_text(held) if log is not None else None
-                        # False only when the shield refused it; a double answers None.
-                        applied = held.update(parameter) is not False
-                        if log is not None:
-                            rows.append(ShadowRow(
-                                name,
-                                before,
-                                value_text(held) if applied else parameter.get("parNewVal"),
-                                applied,
-                                parameter.get("parOldVal"),
-                            ))
-                    elif log is not None and isinstance(name, str):
-                        unseeded.append(name)
-                if log is not None:
-                    _note_push(log, rows, unseeded, payload)
-                appliance.sync_params_to_command("settings")
-                # The fields derived from the parameters (programName above all) follow
-                # the pushed values now, not at the next poll.
-                appliance.derive_attributes()
-                self._ask_cycle_read(appliance, mode_before)
+            applied = False
+            for appliance in appliances:
                 try:
-                    observe_mqtt_update(appliance, observed_values)
+                    self._apply_push(appliance, topic, payload)
                 except Exception:
-                    # observe_mqtt_update is internally failure-safe, so anything
-                    # escaping is a bug in the diagnostics module rather than bad
-                    # input. Still swallowed, because a broken diagnostic must not
-                    # drop an appliance state update, but no longer silently: with a
-                    # bare pass the correlation could be dead for every command and
-                    # look exactly like a correlation that never matched.
-                    _LOGGER.debug(
-                        "MQTT: command correlation failed", exc_info=True
+                    # One appliance's failure must not cost the others their push.
+                    _LOGGER.warning(
+                        "MQTT: handler failed for one appliance on %s",
+                        redact_topic(topic),
+                        exc_info=True,
                     )
-            elif topic and "disconnected" in topic:
-                _LOGGER.info(
-                    "Disconnected %s: %s",
-                    redact_id(appliance.nick_name),
-                    payload.get("disconnectReason"),
-                )
-                # Device-scoped disconnect (haier/things/<mac>/event/disconnected): the
-                # APPLIANCE itself reports offline -- authoritative. Session-presence
-                # disconnects ($aws/events/presence/...) were already intercepted above, so
-                # this never fires on OUR client's session drop. Route through
-                # mark_realtime_disconnected so it CLEARS the realtime liveness marks too --
-                # otherwise a stale REST lastConnEvent=DISCONNECTED (older than the last
-                # traffic) would resurrect the appliance at the next poll. Falls back to the
-                # plain setter for any appliance object that predates the method.
-                mark = getattr(appliance, "mark_realtime_disconnected", None)
-                if callable(mark):
-                    mark()
-                else:  # pragma: no cover - production appliances have the method
-                    appliance.connection = False
-            elif topic and "connected" in topic:
-                # Device-scoped connect (haier/things/<mac>/event/connected): the appliance
-                # reports online. Session-presence connects ($aws/events/presence/...) were
-                # intercepted above, so this is not OUR client's session event. Keep the
-                # transient behavior (connection True, self-corrected at the next REST poll);
-                # we deliberately do NOT arm the realtime liveness here -- only true
-                # mac-scoped `appliancestatus` traffic records liveness, so a bare connect
-                # event cannot over-extend the stale-disconnect protection window.
-                appliance.connection = True
-                _LOGGER.info("Connected %s", redact_id(appliance.nick_name))
-            elif topic and "discovery" in topic:
-                _LOGGER.info("Discovered %s", redact_id(appliance.nick_name))
+                else:
+                    applied = True
+            if not applied:
+                # Nothing changed anywhere: no state update, as before the loop.
+                return
             self._hon.notify()
             _LOGGER.info("%s - %s", redact_topic(topic), redact_identity(payload))
         except Exception:
@@ -700,6 +640,142 @@ class NativeMqttClient:
             # may raise arbitrary types; we must never let one reach the awscrt thread.
             _LOGGER.warning("MQTT: handler failed on %s", redact_topic(topic), exc_info=True)
             return
+
+    def _apply_push(self, appliance: Any, topic: str, payload: dict) -> None:
+        """Apply one MQTT message to one appliance subscribed to its topic."""
+        if topic and "appliancestatus" in topic:
+            # Realtime traffic is authoritative connectivity evidence (the hOn app
+            # trusts it): mark the appliance connected and remember WHEN, using the
+            # cloud-stamped payload `timestamp` (skew-free vs lastConnEvent), BEFORE
+            # parsing parameters so the liveness is recorded even if a later param is
+            # dirty. mark_realtime_seen is positive-only and never raises.
+            appliance.mark_realtime_seen(payload.get("timestamp"))
+            # The cycle's state before this push: a move into or out of a cycle
+            # asks for a read of the context (see `_ask_cycle_read`).
+            mode_before = getattr(appliance, "mach_mode", None)
+            params = appliance.attributes.get("parameters", {})
+            raw_params = payload.get("parameters")
+            if not isinstance(raw_params, list):
+                # The cloud may send parameters as null or a non-list; treat as
+                # empty (dirty data, DEBUG not WARNING) instead of letting it drop
+                # the whole message at the broad except below.
+                if raw_params is not None:
+                    _LOGGER.debug(
+                        "MQTT: appliancestatus parameters not a list (%s), skipping",
+                        type(raw_params).__name__,
+                    )
+                raw_params = []
+            observed_values: dict[str, object] = {}
+            # Every row of this push, for the cycle log of the followed types (issue
+            # #138): held before and after, whether the shield of our own write
+            # refused it, and the keys the shadow does not hold yet.
+            log = getattr(appliance, "cycle_log", None)
+            rows: list[ShadowRow] = []
+            unseeded: list[str] = []
+            for parameter in raw_params:
+                # Skip a single malformed element (e.g. a null in the list) so the
+                # valid parameters in the same batch are still applied (and notify
+                # still fires), instead of dropping the entire message.
+                if not isinstance(parameter, dict):
+                    # Log only the TYPE, never the value (CR#4): a malformed element
+                    # is a raw cloud-controlled scalar; a bare MAC/serial would
+                    # bypass redaction (redact_identity is key-based, a pass-through
+                    # for a scalar). Mirrors the non-object-payload / not-a-list
+                    # branches above. The value is not diagnostically useful anyway.
+                    _LOGGER.debug(
+                        "MQTT: skipping non-dict parameter element: type=%s",
+                        type(parameter).__name__,
+                    )
+                    continue
+                name = parameter.get("parName")
+                if isinstance(name, str) and "parValue" in parameter:
+                    observed_values[name] = parameter["parValue"]
+                # A numbered option slot the catalog maps to a real name: recorded
+                # for the dump only, never translated (as the app).
+                note_slot = getattr(appliance, "note_pushed_option_slot", None)
+                if isinstance(name, str) and callable(note_slot):
+                    note_slot(name)
+                # A parName the shadow does not hold yet is created from the push,
+                # as the app's shadow does (issue #138): the engine builds it
+                # (`adopt_pushed_parameter`), so this module stays clear of
+                # HonAttribute. A double without that method keeps the old way: the
+                # name waits for the next HTTP poll and the cycle log lists it.
+                if name not in params and isinstance(name, str):
+                    adopt = getattr(appliance, "adopt_pushed_parameter", None)
+                    if callable(adopt):
+                        held = adopt(name, parameter)
+                        params[name] = held
+                        if log is not None:
+                            rows.append(ShadowRow(name, None, value_text(held), True, new=True))
+                        continue
+                if name in params:
+                    held = params[name]
+                    # `value_text`, never `str()`: a value the cloud sent as null or
+                    # a number makes `HonAttribute.__str__` raise, and the push must
+                    # still apply.
+                    before = value_text(held) if log is not None else None
+                    # False only when the shield refused it; a double answers None.
+                    applied = held.update(parameter) is not False
+                    if log is not None:
+                        rows.append(ShadowRow(
+                            name,
+                            before,
+                            value_text(held) if applied else parameter.get("parNewVal"),
+                            applied,
+                            parameter.get("parOldVal"),
+                        ))
+                elif log is not None and isinstance(name, str):
+                    unseeded.append(name)
+            if log is not None:
+                _note_push(log, rows, unseeded, payload)
+            appliance.sync_params_to_command("settings")
+            # The fields derived from the parameters (programName above all) follow
+            # the pushed values now, not at the next poll.
+            appliance.derive_attributes()
+            self._ask_cycle_read(appliance, mode_before)
+            try:
+                observe_mqtt_update(appliance, observed_values)
+            except Exception:
+                # observe_mqtt_update is internally failure-safe, so anything
+                # escaping is a bug in the diagnostics module rather than bad
+                # input. Still swallowed, because a broken diagnostic must not
+                # drop an appliance state update, but no longer silently: with a
+                # bare pass the correlation could be dead for every command and
+                # look exactly like a correlation that never matched.
+                _LOGGER.debug(
+                    "MQTT: command correlation failed", exc_info=True
+                )
+        elif topic and "disconnected" in topic:
+            _LOGGER.info(
+                "Disconnected %s: %s",
+                redact_id(appliance.nick_name),
+                payload.get("disconnectReason"),
+            )
+            # Device-scoped disconnect (haier/things/<mac>/event/disconnected): the
+            # APPLIANCE itself reports offline -- authoritative. Session-presence
+            # disconnects ($aws/events/presence/...) were already intercepted above, so
+            # this never fires on OUR client's session drop. Route through
+            # mark_realtime_disconnected so it CLEARS the realtime liveness marks too --
+            # otherwise a stale REST lastConnEvent=DISCONNECTED (older than the last
+            # traffic) would resurrect the appliance at the next poll. Falls back to the
+            # plain setter for any appliance object that predates the method.
+            mark = getattr(appliance, "mark_realtime_disconnected", None)
+            if callable(mark):
+                mark()
+            else:  # pragma: no cover - production appliances have the method
+                appliance.connection = False
+        elif topic and "connected" in topic:
+            # Device-scoped connect (haier/things/<mac>/event/connected): the appliance
+            # reports online. Session-presence connects ($aws/events/presence/...) were
+            # intercepted above, so this is not OUR client's session event. Keep the
+            # transient behavior (connection True, self-corrected at the next REST poll);
+            # we deliberately do NOT arm the realtime liveness here -- only true
+            # mac-scoped `appliancestatus` traffic records liveness, so a bare connect
+            # event cannot over-extend the stale-disconnect protection window.
+            appliance.connection = True
+            _LOGGER.info("Connected %s", redact_id(appliance.nick_name))
+        elif topic and "discovery" in topic:
+            _LOGGER.info("Discovered %s", redact_id(appliance.nick_name))
 
     # -- connection / subscribe / watchdog -------------------------------------
     async def _start(self) -> None:
@@ -731,7 +807,21 @@ class NativeMqttClient:
         # _is_stale_generation).
         self._generation += 1
         generation = self._generation
+        refused = self._refused_generation
+        if refused is not None:
+            await self._api.refresh_after_rejection(refused)
+            if self._api.refresh_generation == refused:
+                # The refresh did not rotate the tokens (token endpoint down, refresh
+                # token consumed): signing again with them would only be refused. The
+                # watchdog backs off and retries; the refusal stays recorded.
+                raise MqttStartupUnavailable(
+                    AWS_TOKEN_FAILED, "token refresh after an MQTT refusal failed"
+                )
+            self._refused_generation = None
         signature = await self._load_aws_signature()
+        # Read after the signature request, which may itself have refreshed the tokens:
+        # this is the generation the id_token below belongs to.
+        self._token_generation = self._api.refresh_generation
         self._client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=AWS_ENDPOINT,
             auth_authorizer_name=AWS_AUTHORIZER,
@@ -801,16 +891,32 @@ class NativeMqttClient:
             # Fast-path already-resolved futures. This avoids a tiny wait_for timeout
             # racing the event-loop callback that copies the concurrent Future result.
             if future.done():
-                future.result()
+                suback = future.result()
             else:
-                await asyncio.wait_for(asyncio.wrap_future(future), _SUBSCRIBE_TIMEOUT)
+                suback = await asyncio.wait_for(
+                    asyncio.wrap_future(future), _SUBSCRIBE_TIMEOUT
+                )
         except asyncio.TimeoutError as err:
             # Attribute the stall to a stable code. No identity in the message
             # (the topic embeds the MAC) -> the bare timeout str only.
             raise HonCodedError(MQTT_SUBSCRIBE_TIMEOUT, str(err)) from err
+        # A code awscrt does not know reads as None, and is left as before.
+        for code in getattr(suback, "reason_codes", None) or ():
+            if code is not None and int(code) >= _SUBACK_REFUSED:
+                # No identity in the message: the topic embeds the MAC.
+                raise SubscribeRefused(f"SUBACK refused the topic, reason code {int(code)}")
         _LOGGER.info("Subscribed to topic %s", redact_topic(topic))
 
-    async def _subscribe_missing(self) -> None:
+    def _missing_topics(self) -> set[str]:
+        """The topics still to subscribe: not acked, not given up on."""
+        given_up = {
+            topic
+            for topic, count in self._refusals.items()
+            if count >= _SUBACK_ATTEMPTS
+        }
+        return self._all_topics() - self._subscribed_topics_set - given_up
+
+    async def _subscribe_missing(self) -> bool:
         # Per-topic isolation (H1): subscribe ONLY the topics not already in the set,
         # and a single topic's failure does NOT abort the others. The earlier
         # sequential "raise on the first timeout" loop starved every appliance AFTER a
@@ -818,9 +924,17 @@ class NativeMqttClient:
         # list permanently killed realtime push for the rest. Here a failed topic is
         # logged and skipped; it is simply retried on the next watchdog tick, while the
         # healthy topics stay subscribed.
-        for topic in self._all_topics():
-            if topic in self._subscribed_topics_set:
-                continue
+        #
+        # True when the broker refused something and nothing failed otherwise: it
+        # answered, so an empty set is not the dead connection the watchdog rebuilds.
+        # Only about the connection the pass started on: an answer of a lost one says
+        # nothing of the next (`_refusals` is rebound when a connection goes).
+        refused = failed = False
+        connection_refusals = self._refusals
+        for topic in self._missing_topics():
+            # Read before the await: a connection lost meanwhile rebinds it, and the
+            # refusal then counts against the old one.
+            refusals = self._refusals
             # Snapshot the set identity BEFORE the await. If a disconnect + awscrt
             # auto-reconnect (SAME generation, so no _start()) fires while this SUBACK
             # is in flight, the lifecycle handlers rebind _subscribed_topics_set to a
@@ -834,6 +948,21 @@ class NativeMqttClient:
                 # stop() cancels+awaits the watchdog: a cancellation must propagate,
                 # never be swallowed as a per-topic failure (it is not one).
                 raise
+            except SubscribeRefused as err:
+                refused = True
+                count = refusals[topic] = refusals.get(topic, 0) + 1
+                if count < _SUBACK_ATTEMPTS:
+                    _LOGGER.debug(
+                        "MQTT: %s (attempt %d of %d), topic %s",
+                        err, count, _SUBACK_ATTEMPTS, redact_topic(topic),
+                    )
+                else:
+                    _LOGGER.warning(
+                        "MQTT: %s (attempt %d of %d), no live updates for topic %s "
+                        "until the next connection",
+                        err, count, _SUBACK_ATTEMPTS, redact_topic(topic),
+                    )
+                continue
             except Exception as err:
                 # Isolate EVERY non-cancellation failure, not just the HonCodedError
                 # timeout: client.subscribe()/the awscrt future can also raise transport
@@ -841,6 +970,7 @@ class NativeMqttClient:
                 # re-open the exact H1 starvation (every later topic skipped this pass).
                 # A failed topic stays missing and is retried next tick; if NOTHING
                 # subscribes the watchdog's blackout escalation still fires.
+                failed = True
                 _LOGGER.warning(
                     "MQTT: subscribe failed for one topic, continuing: %s", err
                 )
@@ -851,6 +981,7 @@ class NativeMqttClient:
             # watchdog tick re-subscribes the topic on the fresh (empty) set.
             if self._subscribed_topics_set is ref:
                 ref.add(topic)
+        return refused and not failed and self._refusals is connection_refusals
 
     # Thin compatibility wrappers over the per-topic primitives above. _subscribe_missing
     # is the path used by create()/the watchdog; these keep the per-appliance call shape
@@ -881,7 +1012,7 @@ class NativeMqttClient:
         # callback) would otherwise loop the in-place re-subscribe forever and never
         # refresh the AWS token via _start(). After _MAX_RESUBSCRIBE_FAILURES we escalate
         # to a full rebuild. Reset to 0 on ANY subscribe progress (a non-empty set after
-        # the pass) or a rebuild. NOTE the change vs the binary-flag design: this counts
+        # the pass), on a pass of refusals alone, or on a rebuild. NOTE the change vs the binary-flag design: this counts
         # ONLY a blackout, NOT a partial miss -- one chronically broken appliance topic
         # (transport alive, other topics subscribed) is appliance-specific and must NOT
         # escalate to a rebuild that would drop the healthy subscriptions too (H1).
@@ -894,14 +1025,13 @@ class NativeMqttClient:
             # looping with an additive backoff (capped, reset on recovery).
             try:
                 await asyncio.sleep(_WATCHDOG_INTERVAL + backoff)
-                # Healthy ONLY when the transport is connected AND every target topic is
-                # in the subscribed set (no missing topics). Checking _connection alone
+                # Healthy ONLY when the transport is connected AND no topic is missing:
+                # each target is subscribed, or was given up on after its refusals
+                # (`_missing_topics`). Checking _connection alone
                 # treated a connected-but-unsubscribed client as healthy and stopped
                 # rebuilding (the original bug), so realtime pushes died silently until
                 # the next full disconnect.
-                if self._connection and not (
-                    self._all_topics() - self._subscribed_topics_set
-                ):
+                if self._connection and not self._missing_topics():
                     failed_ticks = 0
                     backoff = 0
                     resubscribe_failures = 0
@@ -919,7 +1049,7 @@ class NativeMqttClient:
                 if self._connection and resubscribe_failures < _MAX_RESUBSCRIBE_FAILURES:
                     _LOGGER.info("Re-subscribe mqtt topics")
                     gen = self._generation
-                    await self._subscribe_missing()
+                    only_refused = await self._subscribe_missing()
                     # Re-check connection AND generation AFTER the await, not an
                     # unconditional commit (Issue 3): a disconnection callback can land on
                     # the awscrt thread during the subscribe and clear the set (and
@@ -933,8 +1063,9 @@ class NativeMqttClient:
                         # the counters untouched and let the next tick's not-connected
                         # path count the outage normally.
                         continue
-                    if self._subscribed_topics_set:
-                        # At least one topic subscribed -> the connection is ALIVE. Any
+                    if self._subscribed_topics_set or only_refused:  # this connection's
+                        # At least one topic subscribed, or the broker answered every
+                        # one with a refusal -> the connection is ALIVE. Any
                         # topics still missing are appliance-specific (one bad SUBACK),
                         # NOT a dead connection: do NOT escalate to a rebuild (it would
                         # drop the healthy subscriptions). Reset the outage counters as a
@@ -957,12 +1088,12 @@ class NativeMqttClient:
                 # Not connected (or re-subscribe escalated to a rebuild): sustained
                 # downtime only forces a rebuild. Give awscrt's own auto-reconnect a
                 # chance first (see _RECONNECT_AFTER_FAILED_TICKS) -- but an escalation
-                # (blackout cap reached) skips the wait, the connection is already known
-                # dead.
+                # (blackout cap reached, or the broker refused the token) skips the wait,
+                # the connection is already known dead.
                 escalated = (
                     self._connection
                     and resubscribe_failures >= _MAX_RESUBSCRIBE_FAILURES
-                )
+                ) or self._refused_generation is not None
                 if not escalated:
                     failed_ticks += 1
                     if failed_ticks < _RECONNECT_AFTER_FAILED_TICKS:

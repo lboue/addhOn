@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Inicie sessão com a sua conta hOn",
-        "description": "Introduza as credenciais da app Haier hOn. O mesmo e-mail e palavra-passe que usa na aplicação.\n\n⚠️ Esta integração não é oficial e usa a API hOn sem autorização da Haier.",
+        "description": "Introduza as credenciais da app Haier hOn. O mesmo e-mail e palavra-passe que usa na aplicação.\n\nEsta integração não é oficial e usa a API hOn sem autorização da Haier.",
         "data": {
           "email": "E-mail",
           "password": "Palavra-passe",
@@ -109,6 +109,28 @@
           "description": "Nível de registo a aplicar ao canal MQTT em tempo real do hOn."
         }
       }
+    },
+    "set_eco_schedule": {
+      "name": "Definir períodos eco",
+      "description": "Termoacumulador com bomba de calor: escreve os períodos eco tal como a app hOn (o esquema, depois os dias, depois os períodos; um esquema ou dias inalterados não são reenviados), um passo de cada vez, cada um confirmado pelo aparelho antes do seguinte, cerca de 15 segundos por passo. Apenas no modo Eco, com a opção experimental ativa, nas séries m7 e m8.",
+      "fields": {
+        "scheme": {
+          "name": "Esquema",
+          "description": "same: os mesmos períodos todos os dias. different: os períodos abaixo nos dias escolhidos, os outros períodos nos restantes dias."
+        },
+        "days": {
+          "name": "Dias",
+          "description": "Apenas com different: os dias consecutivos, de segunda a domingo, que usam os períodos abaixo."
+        },
+        "windows": {
+          "name": "Períodos",
+          "description": "Até 3 períodos escritos HH:MM-HH:MM, minutos 00, 15, 30 ou 45. Todos os dias com same, nos dias escolhidos com different. Vazio: nenhum período."
+        },
+        "other_windows": {
+          "name": "Outros períodos",
+          "description": "Apenas com different: até 3 períodos para os restantes dias."
+        }
+      }
     }
   },
   "device": {
@@ -123,6 +145,21 @@
     }
   },
   "entity": {
+    "event": {
+      "laundry_cycle": {
+        "name": "Ciclo",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Programa terminado",
+              "care_started": "Fase de cuidado iniciada",
+              "care_finished": "Fase de cuidado terminada",
+              "cycle_ended": "Ciclo concluído"
+            }
+          }
+        }
+      }
+    },
     "sensor": {
       "state": {
         "name": "Estado",
@@ -252,6 +289,9 @@
       "ac_total_energy": {
         "name": "Energia total do ar condicionado"
       },
+      "ac_power": {
+        "name": "Potência do ar condicionado"
+      },
       "pm25": {
         "name": "PM2.5"
       },
@@ -276,6 +316,15 @@
       "water_hardness": {
         "name": "Dureza da água"
       },
+      "eco_index": {
+        "name": "Índice eco"
+      },
+      "water_efficiency": {
+        "name": "Eficiência hídrica"
+      },
+      "water_saving": {
+        "name": "Poupança de água"
+      },
       "current_wash_cycle": {
         "name": "Ciclo atual"
       },
@@ -290,6 +339,12 @@
       },
       "softener_weight": {
         "name": "Amaciador dispensado"
+      },
+      "liquid_detergent_dose": {
+        "name": "Dose de detergente líquido"
+      },
+      "powder_detergent_dose": {
+        "name": "Dose de detergente em pó"
       },
       "estimated_weight": {
         "name": "Peso estimado"
@@ -344,6 +399,9 @@
       },
       "probe_temp_2": {
         "name": "Temperatura da sonda 2"
+      },
+      "probe_target_temp_1": {
+        "name": "Temperatura alvo da sonda 1"
       },
       "salt_level": {
         "name": "Nível de sal",
@@ -454,6 +512,55 @@
           "ready": "Pronto",
           "heating": "A aquecer",
           "holding": "A manter"
+        }
+      },
+      "target_temp": {
+        "name": "Temperatura alvo"
+      },
+      "hot_water_available": {
+        "name": "Água quente disponível"
+      },
+      "zone1_water_temp": {
+        "name": "Temperatura da água da zona 1"
+      },
+      "zone1_water_target": {
+        "name": "Temperatura alvo da água da zona 1"
+      },
+      "dhw_temp": {
+        "name": "Temperatura da água quente sanitária"
+      },
+      "dhw_target_temp": {
+        "name": "Temperatura alvo da água quente sanitária"
+      },
+      "air_to_water_mode": {
+        "name": "Modo selecionado",
+        "state": {
+          "auto": "Auto",
+          "cool": "Arrefecimento",
+          "heat": "Aquecimento",
+          "dhw": "Água quente",
+          "pool": "Piscina",
+          "heat_pool": "Aquecimento + piscina",
+          "auto_dhw": "Auto + água quente",
+          "cool_dhw": "Arrefecimento + água quente",
+          "heat_dhw": "Aquecimento + água quente"
+        }
+      },
+      "air_to_water_operation": {
+        "name": "Funcionamento atual",
+        "state": {
+          "stopped": "Parado",
+          "cool": "Arrefecimento",
+          "heat": "Aquecimento"
+        }
+      },
+      "heat_pump_mode": {
+        "name": "Modo",
+        "state": {
+          "auto": "Auto",
+          "eco": "Eco",
+          "electric": "Elétrico",
+          "vacation": "Férias"
         }
       },
       "heat_pump_state": {
@@ -619,6 +726,18 @@
           "cheese": "Queijos",
           "fruit_and_veg": "Fruta e legumes"
         }
+      },
+      "eco_window": {
+        "name": "Período eco"
+      },
+      "compressor_energy": {
+        "name": "Energia do compressor"
+      },
+      "heater_energy": {
+        "name": "Energia da resistência elétrica"
+      },
+      "heat_produced": {
+        "name": "Calor produzido"
       }
     },
     "binary_sensor": {
@@ -640,6 +759,36 @@
       "child_lock": {
         "name": "Bloqueio para crianças"
       },
+      "powered_on": {
+        "name": "Ligado"
+      },
+      "fast_dhw": {
+        "name": "Água quente rápida"
+      },
+      "turbo_active": {
+        "name": "Turbo ativo"
+      },
+      "quiet_active": {
+        "name": "Silencioso ativo"
+      },
+      "electric_heater_1": {
+        "name": "Resistência elétrica 1"
+      },
+      "electric_heater_2": {
+        "name": "Resistência elétrica 2"
+      },
+      "compressor_heating": {
+        "name": "Aquecimento por compressor"
+      },
+      "electric_heating": {
+        "name": "Aquecimento elétrico"
+      },
+      "boost": {
+        "name": "Boost"
+      },
+      "sterilization_running": {
+        "name": "Esterilização"
+      },
       "drum_clean_needed": {
         "name": "Limpeza do tambor necessária"
       },
@@ -649,6 +798,9 @@
       "dry_clean_needed": {
         "name": "Limpeza do condensador necessária"
       },
+      "water_tank_full": {
+        "name": "Depósito de água cheio"
+      },
       "connectivity": {
         "name": "Conectividade"
       },
@@ -657,6 +809,9 @@
       },
       "preheat": {
         "name": "Pré-aquecimento"
+      },
+      "probe_connected_1": {
+        "name": "Sonda 1 ligada"
       },
       "extra_dry": {
         "name": "Secagem extra em utilização"
@@ -669,6 +824,9 @@
       },
       "eco_express": {
         "name": "Eco express em utilização"
+      },
+      "add_dish": {
+        "name": "Adição de loiça possível"
       },
       "keep_fresh": {
         "name": "Manter fresco"
@@ -844,6 +1002,9 @@
       "combi_mode_zone6": {
         "name": "Zona 6 em ponte"
       },
+      "vacation_active": {
+        "name": "Modo férias"
+      },
       "defrost": {
         "name": "Degelo"
       }
@@ -852,14 +1013,20 @@
       "boost": {
         "name": "Boost"
       },
+      "sterilization_schedule": {
+        "name": "Esterilização programada"
+      },
       "sleep": {
-        "name": "Modo de dormir"
+        "name": "Modo noturno"
       },
       "mute": {
-        "name": "Mudo"
+        "name": "Modo Silencioso"
       },
       "eco": {
-        "name": "Eco"
+        "name": "Som das teclas"
+      },
+      "eco_mode": {
+        "name": "Modo ECO"
       },
       "rapid": {
         "name": "Rápido"
@@ -957,6 +1124,9 @@
       "anti_crease_time": {
         "name": "Tempo antivincos"
       },
+      "best_ironing": {
+        "name": "Engomar fácil"
+      },
       "pause": {
         "name": "Pausa"
       },
@@ -1042,6 +1212,12 @@
       },
       "delay_off_time": {
         "name": "Atraso de desligamento"
+      },
+      "sterilization_interval": {
+        "name": "Intervalo de esterilização"
+      },
+      "sterilization_temperature": {
+        "name": "Temperatura de esterilização"
       }
     },
     "select": {
@@ -1094,6 +1270,15 @@
           "fruit_and_veg": "Fruta e legumes"
         }
       },
+      "wine_program": {
+        "name": "Programa"
+      },
+      "wine_program_zone2": {
+        "name": "Programa da zona 2"
+      },
+      "wine_program_zone3": {
+        "name": "Programa da zona 3"
+      },
       "spin_speed": {
         "name": "Velocidade de centrifugação"
       },
@@ -1109,7 +1294,45 @@
           "hang_dry": "Seco para pendurar",
           "smart_dry": "Secagem inteligente",
           "wool_dry": "Secagem de lã",
-          "ready_to_wear": "Pronto para vestir"
+          "ready_to_wear": "Pronto para vestir",
+          "no_dry": "Sem secagem"
+        }
+      },
+      "dry_time": {
+        "name": "Tempo de secagem",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
         }
       },
       "temp_level": {
@@ -1176,12 +1399,15 @@
       "fan_direction_vertical": {
         "name": "Direção vertical do ar",
         "state": {
+          "1": "Teto",
           "position_2": "Posição 2",
+          "3": "Chão",
           "position_4": "Posição 4",
-          "position_5": "Posição 5",
+          "position_5": "Boost",
           "position_6": "Posição 6",
           "position_7": "Posição 7",
-          "swing": "Oscilação"
+          "swing": "Oscilação",
+          "9": "Envolvente"
         }
       },
       "fan_direction_horizontal": {
@@ -1250,6 +1476,9 @@
       },
       "reset_debug": {
         "name": "Repor depuração"
+      },
+      "vacation_clear": {
+        "name": "Cancelar férias"
       }
     },
     "fan": {
@@ -1258,6 +1487,30 @@
       },
       "hood": {
         "name": "Exaustor"
+      }
+    },
+    "water_heater": {
+      "heat_pump_water_heater": {
+        "name": "Termoacumulador",
+        "state": {
+          "heat_pump": "Auto",
+          "eco": "Eco",
+          "electric": "Elétrico",
+          "off": "Desligado"
+        }
+      }
+    },
+    "date": {
+      "vacation_start": {
+        "name": "Início das férias"
+      },
+      "vacation_end": {
+        "name": "Fim das férias"
+      }
+    },
+    "time": {
+      "sterilization_time": {
+        "name": "Hora da esterilização"
       }
     }
   },
@@ -1277,6 +1530,12 @@
     "hpwh_boost_at_target": {
       "message": "O boost não pode iniciar: a água já está à temperatura definida."
     },
+    "hpwh_fahrenheit_unit": {
+      "message": "A temperatura não foi enviada: o termoacumulador está definido em Fahrenheit, o que ainda não é suportado. Defina Celsius no painel ou utilize a aplicação hOn."
+    },
+    "hpwh_set_temperature_operation_mode": {
+      "message": "Defina o modo com set_operation_mode e depois a temperatura."
+    },
     "hpwh_sterilization_running": {
       "message": "Indisponível enquanto o ciclo anti-legionela está em execução."
     },
@@ -1286,14 +1545,26 @@
     "hpwh_unavailable": {
       "message": "O termoacumulador não aceita comandos agora: verifique os erros e o controlo remoto no painel."
     },
+    "hpwh_vacation_active": {
+      "message": "Indisponível enquanto o modo férias está ativo."
+    },
     "invalid_setpoint": {
       "message": "O valor {value} não é permitido (permitidos: {allowed})."
+    },
+    "wine_temperature_no_program": {
+      "message": "Nenhum programa desta zona aceita {value} °C (aceites: {allowed}). Nada foi enviado."
     },
     "program_not_found": {
       "message": "O programa \"{program}\" não foi encontrado."
     },
     "program_not_supported": {
       "message": "O programa \"{program}\" não é suportado por este dispositivo."
+    },
+    "remote_control_off": {
+      "message": "O controlo remoto está desligado no aparelho: ative-o no painel do aparelho para iniciar um programa a partir do Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "O modo \"{mode}\" não é suportado por este dispositivo."
     },
     "setpoint_cleared_modes": {
       "message": "O aparelho estava a escolher esta temperatura, por isso os modos ativos foram desligados. Defina a temperatura novamente."
@@ -1318,9 +1589,53 @@
     },
     "speed_not_supported": {
       "message": "Este purificador funciona em modos discretos e não tem velocidade de ventilação. Defina um modo predefinido em vez de uma percentagem."
+    },
+    "vacation_dates_read_only": {
+      "message": "As datas das férias só podem ser alteradas com a opção experimental ativa."
+    },
+    "sterilization_time_read_only": {
+      "message": "A hora da esterilização só pode ser alterada com a opção experimental ativa."
+    },
+    "hpwh_write_not_supported": {
+      "message": "Este termoacumulador não aceita esta definição a partir do Home Assistant: a sua série ou o seu esquema de comandos não é suportado."
+    },
+    "hpwh_vacation_dates_order": {
+      "message": "As férias têm de terminar depois do dia em que começam."
+    },
+    "hpwh_sterilization_unreadable": {
+      "message": "As definições atuais de esterilização não podem ser lidas, por isso não podem ser reenviadas inalteradas: tente novamente após a próxima atualização."
+    },
+    "hpwh_eco_first": {
+      "message": "Mude primeiro o termoacumulador para Eco."
+    },
+    "hpwh_eco_days_invalid": {
+      "message": "Com períodos diferentes por dia, escolha um ou mais dias consecutivos, de segunda a domingo."
+    },
+    "hpwh_eco_different_only": {
+      "message": "Os dias e os outros períodos aplicam-se apenas ao esquema different."
+    },
+    "hpwh_eco_window_invalid": {
+      "message": "O período {window} não é válido: escreva HH:MM-HH:MM, minutos 00, 15, 30 ou 45, com o fim depois do início e sem se sobrepor a outro período."
+    },
+    "hpwh_eco_too_many_windows": {
+      "message": "No máximo 3 períodos por conjunto."
+    },
+    "hpwh_eco_step_not_applied": {
+      "message": "O termoacumulador não aplicou o passo {step} de {steps} dos períodos eco; os passos seguintes não foram enviados."
     }
   },
   "issues": {
+    "inventory_changed": {
+      "title": "Os aparelhos da sua conta hOn mudaram",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Recarregar a integração",
+            "description": "Desde o último carregamento da integração, a lista de aparelhos da sua conta hOn mudou: {added} adicionados, {removed} removidos, {updated} com firmware ou série novos.\n\nConfirme para recarregar a integração e aplicar a mudança. Até lá, os aparelhos removidos da conta deixam de ser consultados e aparecem como indisponíveis. Este aviso também desaparece sozinho se a lista voltar ao que era."
+          }
+        }
+      }
+    },
     "ref_program_select_replaced": {
       "title": "A lista de programas do frigorífico foi substituída",
       "description": "A lista única de programas do seu frigorífico (`select.…_ref_program`) foi removida, porque o aparelho não funciona assim: Super Cool, Super Freeze, Auto-Set e Modo férias são quatro definições independentes e podem estar ativas ao mesmo tempo, e desligar uma delas desligava as outras três com ela.\n\nAgora são quatro interruptores. A gaveta My Zone tem o seu próprio seletor de modo, e cada predefinição descarregada tem um botão que a envia.\n\n**Qualquer automação ou script que chamava `select.select_option` na entidade antiga precisa de ser atualizado.** Não vai dar erro: o Home Assistant responde a uma chamada para uma entidade que já não existe com um aviso no registo e uma chamada de serviço bem-sucedida, por isso a automação continua a correr e não faz nada.\n\nDispense este aviso depois de verificar."

@@ -49,8 +49,34 @@ _UNREAD = object()
 # dashboard shows a cycle for (apk2 decomp.txt @2588640-2588665); the dishwasher's adds
 # 4. The app's context read also takes test 8 (@3398666-3398745), left out so that one
 # set rules the name, the select and the cycle edges alike (review of PR #139, S4).
+# Shadow keys never copied into a command, by appliance type (issue #152). On a real
+# AC (2026-11-23) a delivered `settings` send with echoStatus=1 left the shadow at 0,
+# its lastUpdate frozen since 2025-02-10: the shadow does not follow that parameter.
+# Copying it would put the stale value back into `settings`, and the next whole-group
+# send (temperature, fan, any switch) would undo what Home Assistant wrote. The command
+# keeps the last written value instead (kept across a restart by the switch), and the
+# AC startProgram and stopProgram carry it too (ac_command.program_settings and
+# ac_command.async_send_ac_stop).
+_SHADOW_UNSYNCED: Mapping[str, frozenset[str]] = MappingProxyType(
+    {"AC": frozenset({"echoStatus"})}
+)
+
+
+def shadow_unsynced(appliance_type: Any, key: str) -> bool:
+    """True when `key` of this appliance type is never synced from the shadow."""
+    return key in shadow_unsynced_keys(appliance_type)
+
+
+def shadow_unsynced_keys(appliance_type: Any) -> frozenset[str]:
+    """The keys of this appliance type never synced from the shadow (issue #152)."""
+    return _SHADOW_UNSYNCED.get(str(appliance_type or "").upper(), frozenset())
+
+
 _CYCLE_MODES = frozenset({2, 3, 5})
 _CYCLE_MODES_BY_TYPE = {"DW": _CYCLE_MODES | {4}}
+# A numbered option slot as the cloud names it (`opt1`..`opt9`), the key of the
+# catalog's `options` map (see `HonAppliance.note_pushed_option_slot`).
+_OPTION_SLOT_RE = re.compile(r"opt[1-9]")
 # The types whose starts are followed when a cycle begins elsewhere (issue #112, decision
 # D4 of 2026-10-06): the four the app's dashboard shows a running programme for.
 FOLLOWED_TYPES = frozenset({"WM", "WD", "TD", "DW"})
@@ -76,6 +102,97 @@ _STATISTICS_SHAPES: dict[str, tuple[type, ...]] = {
     "temperatureUsage": (dict,),
     "loadingPercentage": (list,),
 }
+# A v2 answer carrying one of these with a value is an error body, whatever else it
+# carries: on 2026-11-08 a beta5 dump of an HQD washer showed the cloud answering a 200
+# that mixed `errorMessage`/`errorType`/`requestId` with stale statistics (a counter two
+# behind, `loadingPercentage` dated at midnight, no `resultCode`, no cleaning maps) at
+# every other poll for two hours, and the shape check let it through: the washes counter
+# swung every minute. Such an answer is discarded and the last good one kept; the
+# version does not change (the next poll asks v2 again).
+_STATISTICS_ERROR_KEYS = ("errorMessage", "errorType")
+# A v2 answer can be stale without saying so: on 2026-11-11 a v5.29.0 dump of an HQD
+# washer showed the cloud alternating the fresh statistics (`programsCounter` 41, rows
+# dated to the second) with an older version carrying no error key (39, rows dated at
+# midnight), and the washes counter swung 41<->39 every minute. The app compares nothing
+# (apk2 decomp.txt @4192286-4192419, `apk2/analysis/issue138-beta3/21` section 4) but
+# reads once per screen, not every minute. A v2 answer whose counter is lower than the
+# last one taken is discarded like an error body, as `stale`. This many in a row and the
+# lower counter is believed and becomes the base: a counter that really went back (an
+# appliance reset, an account moved) must not freeze the statistics until a reload. At a
+# poll a minute that is ten minutes; the alternation seen never got past one in a row.
+STALE_STATISTICS_LIMIT = 10
+# Statistics and `/maintenance-cycle` are read at most this often per appliance, plus
+# once after the end of a followed cycle (owner's decision of 2026-12-01, B7-1): every
+# minute they were two of the three requests of each poll, for counters that move at
+# the end of a cycle. The app keeps its statistics for 10 (apk2 decomp.txt @3337869).
+STATISTICS_INTERVAL = 600  # seconds
+
+
+def _statistics_error(answer: Mapping[str, Any]) -> Optional[str]:
+    """Why `answer` is an error body and not the statistics, None when it is not: its
+    `errorType` when that is a bare name the dump can print, `error` otherwise.
+
+    A null, empty or blank error field says nothing (review of PR #146): an answer
+    carrying only those is the statistics. The name is capped at the 64 characters
+    `diagnostics._statistics_reason` prints, so the dump and the cycle log agree."""
+    if all(_blank(answer.get(key)) for key in _STATISTICS_ERROR_KEYS):
+        return None
+    kind = answer.get("errorType")
+    if isinstance(kind, str) and kind.isidentifier() and len(kind) <= 64:
+        return kind
+    return "error"
+
+
+def _blank(value: Any) -> bool:
+    """Whether an error field carries nothing: None, or a string of only whitespace."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+# A `/maintenance-cycle` answer carrying one of these with a value, or a `resultCode`
+# other than zero, is an error body and not the cleaning counters: on 2026-11-11 a
+# v5.29.0 dump of an HQD washer showed the cloud answering a 200 whose payload was
+# `resultCode "1"`, `errorCode "1003"`, `errorDescription "SQL error: "` and no cleaning
+# map, at alternate polls. Merged as it came, the cleaning binaries went unknown and the
+# three keys entered the statistics. The app checks none of them and is saved by its
+# store, which merges the payload over the maps it holds (`STORE_MAINTENANCE`, apk2
+# decomp.txt @1346088-1346113; `apk2/analysis/issue138-beta3/21`); here the answer is
+# discarded and the last good one merged in its place.
+_MAINTENANCE_ERROR_KEYS = ("errorCode", "errorDescription", "errorMessage", "errorType")
+
+
+def _maintenance_error(answer: Mapping[str, Any]) -> Optional[str]:
+    """Why `answer` is an error body and not the cleaning counters, None when it is
+    not: `maintenance_<errorCode>` when that is a bare name the dump can print (64
+    characters, `diagnostics._statistics_reason`), `maintenance` otherwise.
+
+    A `resultCode` that is null or blank says nothing, and neither does an error field
+    that is; "0", 0 and "0.0" are all the zero of a good answer, for the `errorCode`
+    as for the `resultCode` (an error code of zero names no error)."""
+    code = answer.get("resultCode")
+    failed = not _blank(code) and not _zero(code)
+    error = answer.get("errorCode")
+    silent = all(
+        _blank(answer.get(key)) for key in _MAINTENANCE_ERROR_KEYS if key != "errorCode"
+    ) and (_blank(error) or _zero(error))
+    if not failed and silent:
+        return None
+    # A zero or blank `errorCode` names no error even on an answer rejected for its
+    # `resultCode` or for another error field: that one is plain `maintenance`, never
+    # `maintenance_0` or a bare `maintenance_`.
+    named = isinstance(error, (str, int)) and not isinstance(error, bool)
+    if named and not _blank(error) and not _zero(error):
+        reason = f"maintenance_{str(error).strip()}"
+        if reason.isidentifier() and len(reason) <= 64:
+            return reason
+    return "maintenance"
+
+
+def _zero(value: Any) -> bool:
+    """Whether a `resultCode` reads as zero, as text or as a number."""
+    try:
+        return float(str(value).strip()) == 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _statistics_shaped(answer: Mapping[str, Any]) -> bool:
@@ -193,10 +310,30 @@ class HonAppliance:
         self._appliance_model: dict[str, Any] = {}
         self._commands: dict[str, HonCommand] = {}
         self._statistics: dict[str, Any] = {}
+        # When the statistics were last asked for (monotonic), None before the first
+        # read, and whether the end of a cycle asked for one (`statistics_due`).
+        self._statistics_asked_at: Optional[float] = None
+        self._statistics_wanted = False
         # Which statistics endpoint answered last and why v1 did, for the dump
         # (`statistics_source`); None before the first read. A fallback is sticky.
         self._statistics_source: Optional[dict[str, Any]] = None
+        # The last v2 answer taken, as it came: what a poll whose v2 answer is an error
+        # body gets instead (`_read_statistics`); a copy, the merge writes into the one
+        # returned.
+        self._statistics_kept: dict[str, Any] = {}
+        # The v2 answers discarded as stale since the last one taken
+        # (`_statistics_stale`, `STALE_STATISTICS_LIMIT`).
+        self._statistics_stale_run = 0
         self._statistics_v1_only = False
+        # The good `/maintenance-cycle` answers taken, each laid over the ones before, {}
+        # before the first: what is merged into the statistics (`_read_maintenance`); and
+        # why the last answer was discarded, None once a good one came (`statistics_source`).
+        self._maintenance_kept: dict[str, Any] = {}
+        self._maintenance_rejected: Optional[str] = None
+        # Maintenance reads started, and the one whose answer the kept map holds: an
+        # answer from an earlier read never replaces a later one's.
+        self._maintenance_reads = 0
+        self._maintenance_applied = 0
         self._attributes: dict[str, Any] = {}
         self._zone = zone
         self._additional_data: dict[str, Any] = {}
@@ -208,6 +345,13 @@ class HonAppliance:
         # starts it was opened to show.
         self._command_history_at: Optional[datetime] = None
         self._command_history_refresh: Optional[str] = None
+        # The last `startProgram` body the cloud accepted from this integration, shaped
+        # as a `/history` row (see `note_sent_command`); None before the first.
+        self._last_sent_start: Optional[dict[str, Any]] = None
+        # {optN: {"name": mapped option name, "at": HA's UTC instant}} for the last
+        # push that named a numbered option slot the catalog maps to a real name
+        # (see `note_pushed_option_slot`). Read by the diagnostics dump only.
+        self._pushed_option_slots: dict[str, dict[str, Any]] = {}
         # Following a cycle started elsewhere (issue #112, see `_follow_new_cycle`):
         # the start the last recovery used, the last `commandHistory` start seen, the
         # last activity seen, the start announced and still awaited, the programme an
@@ -225,6 +369,9 @@ class HonAppliance:
         self._announced_polls_left = 0
         self._follow_task: Optional[asyncio.Task] = None
         self._follow_list: Optional[list[dict[str, Any]]] = None
+        # Bumped when a panel start ends the follow: a read in flight that began
+        # before it is stale and must not land (see `_read_followed`).
+        self._follow_generation = 0
         self._followed_starts = 0
         # The cycle the context's activity last described (issue #130, see
         # `_watch_cycle`). Written by the context read alone, on the client loop; a push
@@ -406,12 +553,54 @@ class HonAppliance:
             parameters[name] = held
         return held
 
+    def note_pushed_option_slot(self, name: str) -> None:
+        """Remember a push that named a numbered option slot the catalog maps.
+
+        The app never translates an `optN` it reads: `getStarCycle` only folds
+        `optNFav` onto `optN` (apk2 decomp.txt @993275-993371), the options whose
+        `originalKey` is `optN` (@994306-995164) serve only to SEND
+        (@993438, @2631628), and the shadow takes every pushed name as it is
+        (@3217930-3217960). The dumps show `optN` in the shadow only on slots the
+        catalog does not map; one the catalog DOES map would be a push the cloud did
+        not translate. So this only records it, for the dump: the slot, the name
+        `options` gives it, and when. The value is not touched. Called by the MQTT
+        transport on the awscrt thread; never raises.
+        """
+        try:
+            if not _OPTION_SLOT_RE.fullmatch(name):
+                return
+            mapped = self.options.get(name)
+        except Exception:  # noqa: BLE001 - a diagnostic must never drop a push
+            _LOGGER.debug("Option slot push not recorded", exc_info=True)
+            return
+        if not isinstance(mapped, str) or not mapped or mapped == name:
+            return
+        self._pushed_option_slots[name] = {
+            "name": mapped,
+            "at": datetime.now(timezone.utc),
+        }
+
+    @property
+    def pushed_option_slots(self) -> dict[str, dict[str, Any]]:
+        """{optN: {"name", "at"}} of the pushes `note_pushed_option_slot` recorded.
+
+        Read by the diagnostics dump only."""
+        return {slot: dict(row) for slot, row in list(self._pushed_option_slots.items())}
+
     @property
     def statistics_source(self) -> Optional[dict[str, Any]]:
         """`{"version": "v2" | "v1", "fallback": None | reason}` of the last statistics
-        read (issue #138): the reason is `"empty"` or the class name of what v2 raised.
-        None before the first read. Read by the diagnostics dump only."""
-        return self._statistics_source
+        read (issue #138): the reason is `"empty"`, `"shape"` or the class name of what
+        v2 raised. A v2 answer discarded adds `"rejected"`, until the next answer taken:
+        an error body's `errorType` or `"error"`, or `"stale"` for a cycle counter that
+        went down; a `/maintenance-cycle` answer discarded as an error body adds
+        `"maintenance_rejected"`, `maintenance_<errorCode>` or `"maintenance"`, until
+        the next good one. None before the first read. Read by the diagnostics dump
+        only."""
+        source = self._statistics_source
+        if source is None or self._maintenance_rejected is None:
+            return source
+        return {**source, "maintenance_rejected": self._maintenance_rejected}
 
     @property
     def info(self) -> dict[str, Any]:
@@ -436,6 +625,31 @@ class HonAppliance:
         poll.
         """
         return self._command_history
+
+    @property
+    def last_sent_start(self) -> Optional[dict[str, Any]]:
+        """The last `startProgram` the cloud accepted from here, as a `/history` row.
+
+        `{"command": {...}}` with the body's `commandName`, `programName`, `timestamp`,
+        `parameters` and `ancillaryParameters`, or None before the first. The
+        `/history` list is read at load and for a new cycle only, so a start sent
+        since is found here (the AC's Eco switch reads its `ecoMode`, as the app reads
+        the current command's, apk2 decomp.txt @4538645).
+        """
+        return self._last_sent_start
+
+    def note_sent_command(self, data: Mapping[str, Any]) -> None:
+        """Keep `data`, a command body the cloud accepted, when it is a start."""
+        if data.get("commandName") != "startProgram":
+            return
+        command = {
+            key: data.get(key)
+            for key in ("commandName", "programName", "timestamp")
+        }
+        for group in ("parameters", "ancillaryParameters"):
+            values = data.get(group)
+            command[group] = dict(values) if isinstance(values, Mapping) else {}
+        self._last_sent_start = {"command": command}
 
     @property
     def command_history_at(self) -> Optional[datetime]:
@@ -823,8 +1037,15 @@ class HonAppliance:
     def _watch_activity(self) -> None:
         activity = self._attributes.get("activity")
         started = activity.get("activityStarted") if isinstance(activity, dict) else None
+        details = activity.get("attributes") if isinstance(activity, dict) else None
+        details = details if isinstance(details, dict) else {}
         if self._seen_activity is _UNSEEN:
             self._seen_activity = started or None
+            # A panel cycle already running when Home Assistant starts has no row in
+            # /history to be recovered from: the baseline activity points it as a new
+            # one would. Read at rest, it is seen again at the next poll (`_UNSEEN`).
+            if started and details.get("channel") == "appliance":
+                self._follow_panel_start(started, _UNSEEN)
             return
         if not started or started == self._seen_activity:
             if self._announced_programme is not None:
@@ -834,9 +1055,7 @@ class HonAppliance:
                 if self._announced_polls_left <= 0:
                     self._announced_programme = None
             return
-        self._seen_activity = started
-        details = activity.get("attributes") if isinstance(activity, dict) else None
-        details = details if isinstance(details, dict) else {}
+        previous, self._seen_activity = self._seen_activity, started
         programme = _programme_key(details.get("programName"))
         announced, self._announced_programme = self._announced_programme, None
         if announced is not None and (
@@ -845,12 +1064,76 @@ class HonAppliance:
             # The slot already announced this cycle's start: one read is enough (S1:
             # only when the activity names that programme, or names none).
             return
-        if details.get("channel") == "appliance" or programme is None:
-            # Started on the panel: such a start never reaches /history. An activity
-            # naming no programme cannot tell its row from another (S4).
+        if details.get("channel") == "appliance":
+            # Started on the panel: such a start never reaches /history, so nothing is
+            # read; the activity itself points the active programme (issue #138).
+            self._follow_panel_start(started, previous)
+            return
+        if programme is None:
+            # An activity naming no programme cannot tell its row from another (S4).
             return
         self._awaited_programme = programme
         self._arm_follow()
+
+    def _follow_panel_start(self, started: Any, previous: Any) -> None:
+        """Point the active programme at the cycle a panel start runs (issue #138).
+
+        The reporter's HQD washer, 2026-10-31: Cottons (prCode 115) started on the
+        panel while the last start `/history` listed was Technical fabrics, which
+        stayed the active category: the option selects offered its lists and, at the
+        end of the cycle, the programme select fell back to it. The app's dashboard
+        rebuilds its card from the shadow's prCode and lays the activity over it,
+        unless the activity's prCode contradicts the shadow's
+        (`apk2/analysis/issue138-beta3/15-app-programma-e-liste-dopo-avvio-pannello.md`
+        section 1, apk2 decomp.txt @2591689-2591740 for the guard, @2591737-2591914 for
+        the base). Decision of 2026-11-02: the same here, through
+        `HonCommandLoader.recover_panel_start`, with the schema rebuilt and the
+        activity's values on it; `history_recovery` says `panel`.
+
+        The activity counts only once the shadow's `machMode` says the cycle runs,
+        as for the name (issue #130, decision 6): the cycle kept by `_watch_cycle`
+        in this same read is the one applied. Read while the shadow still says idle,
+        or still holds the previous code against the activity's (the app's guard),
+        it is left for the next poll to see again. A failure while pointing is
+        logged and the poll goes on. Runs on the client loop only.
+
+        The panel's cycle is the newest: a follow an app start left pending (its row
+        not listed yet, or its read still in flight) would otherwise land afterwards
+        and put that start back over it. Once pointed, the follow ends, a list read
+        and not yet applied is dropped, and a read in flight is told not to land
+        (`_follow_generation`); the task itself is left to finish.
+        """
+        cycle = self._cycle_activity
+        if cycle is None or cycle.started != started:
+            self._seen_activity = previous
+            return
+        if cycle.code is None or cycle.activity_code != cycle.code:
+            # The shadow may still hold the previous code when the activity arrives:
+            # seen again at the next poll, as one read at rest. A contradiction that
+            # stays changes nothing on any poll.
+            self._seen_activity = previous
+            return
+        try:
+            how = HonCommandLoader(
+                self._api, self, self._catalog_repository
+            ).recover_panel_start(
+                self._commands, cycle.programme, cycle.code, cycle.options
+            )
+        except Exception:  # noqa: BLE001 - the poll must go on
+            _LOGGER.warning(
+                "Appliance %s: the panel start of %s (prCode %s) could not point the "
+                "active programme; the last recovered one stays",
+                self.appliance_type,
+                cycle.programme,
+                cycle.code,
+                exc_info=True,
+            )
+            return
+        if how is not None:
+            self._history_recovery = {**self._history_recovery, "startProgram": how}
+            self._end_follow()
+            self._follow_list = None
+            self._follow_generation += 1
 
     def _arm_follow(self) -> None:
         # A new start gets its own reads, whatever an earlier one left (S6).
@@ -872,8 +1155,11 @@ class HonAppliance:
         self._follow_task = asyncio.get_running_loop().create_task(self._read_followed())
 
     async def _read_followed(self) -> None:
+        generation = self._follow_generation
         history = await self.refresh_command_history()
-        if history is not None:
+        # A panel start ended the follow while this read was out: its list is older
+        # than the cycle now pointed, and is not kept for the next poll.
+        if history is not None and generation == self._follow_generation:
             self._follow_list = history
 
     @property
@@ -990,6 +1276,8 @@ class HonAppliance:
         self._context_reads_started += 1
         order = self._context_reads_started
         asked = datetime.now(timezone.utc)
+        # The clock `update()` reads (`context_read_within`), naive local as there.
+        started = datetime.now()
         attributes = await self.api.load_attributes(self)
         log = self._cycle_log
         if order < self._context_read_applied:
@@ -1003,6 +1291,11 @@ class HonAppliance:
                     _LOGGER.debug("Cycle log failed", exc_info=True)
             return False
         self._context_read_applied = order
+        # Every applied read counts as the last one, the setup's included (B7-6): only
+        # `update()` set the clock before, so the first poll read again the context
+        # the setup had read seconds earlier.
+        if self._last_update is None or self._last_update < started:
+            self._last_update = started
         activity = attributes.get("activity", _UNREAD)
         rows: list[_cycle_log.ShadowRow] = []
         for name, values in attributes.pop("shadow", {}).get("parameters", {}).items():
@@ -1154,14 +1447,82 @@ class HonAppliance:
         if self._extra:
             self._attributes = self._extra.attributes(self._attributes)
 
+    def statistics_due(self) -> bool:
+        """Whether the poll should read the statistics now (B7-1): never read yet,
+        asked for by the end of a cycle, or last asked `STATISTICS_INTERVAL` ago."""
+        if self._statistics_wanted or self._statistics_asked_at is None:
+            return True
+        return monotonic() - self._statistics_asked_at >= STATISTICS_INTERVAL
+
+    def ask_statistics(self) -> None:
+        """Have the next poll read the statistics: a followed cycle just ended, and
+        its counters move then. Only sets a flag, so any thread may call it."""
+        self._statistics_wanted = True
+
     async def load_statistics(self) -> None:
+        # Stamped when asked, not when answered: a read that fails waits for the next
+        # turn like one that answers, so the interval also bounds a failing endpoint.
+        self._statistics_asked_at = monotonic()
+        self._statistics_wanted = False
         self._statistics = await self._read_statistics()
         # The statistics half as it came, before the merge writes into it.
         statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
-        maintenance = await self.api.load_maintenance(self)
+        maintenance = await self._read_maintenance()
         self._statistics |= maintenance
         if self._cycle_log is not None:
             self._log_statistics(self._cycle_log, statistics, maintenance)
+
+    async def _read_maintenance(self) -> dict[str, Any]:
+        """The `/maintenance-cycle` payload to merge over the statistics.
+
+        An answer that is an error body (`_maintenance_error`: seen at alternate polls
+        with no cleaning map, dump of 2026-11-11) is discarded: the last good answer is
+        handed back ({} before one), so the cleaning counters stay and the error keys
+        never enter the statistics; `statistics_source` says `maintenance_rejected` and
+        the cycle log gets a row. A good answer clears that.
+
+        The kept map is the app's store: every good answer is laid over what is held
+        (`STORE_MAINTENANCE` is an `Object.assign` of the payload over the appliance's
+        entry, apk2 decomp.txt @1346088-1346113), and what is held is what gets merged.
+        So an empty answer, or one missing a cleaning map an earlier one carried,
+        leaves the counters where they were instead of dropping them for that poll;
+        an empty one says nothing and changes nothing else. As in the app, a map the
+        cloud stops sending stays until the restart.
+
+        Two reads of one appliance can overlap. The answer of the earlier one, coming
+        back last, is not laid over the later one's.
+        """
+        self._maintenance_reads += 1
+        read = self._maintenance_reads
+        answer = await self.api.load_maintenance(self)
+        if not isinstance(answer, Mapping):
+            return answer
+        if not answer:
+            return dict(self._maintenance_kept)
+        rejected = _maintenance_error(answer)
+        if rejected is None:
+            if read > self._maintenance_applied:
+                self._maintenance_applied = read
+                self._maintenance_kept = {**self._maintenance_kept, **answer}
+                self._maintenance_rejected = None
+            return dict(self._maintenance_kept)
+        _LOGGER.debug(
+            "Maintenance answered an error body for %s (%s): kept the last",
+            self.appliance_type,
+            rejected,
+        )
+        self._maintenance_rejected = rejected
+        self._log_rejected(rejected)
+        return dict(self._maintenance_kept)
+
+    def _log_rejected(self, reason: str) -> None:
+        """A statistics or maintenance answer discarded, in the cycle log. Never raises."""
+        if self._cycle_log is None:
+            return
+        try:
+            self._cycle_log.statistics_rejected(reason=reason)
+        except Exception:  # noqa: BLE001 - the log must never cost the poll
+            _LOGGER.debug("Cycle log failed", exc_info=True)
 
     def _log_statistics(
         self, log: _cycle_log.CycleLog, statistics: Any, maintenance: Any
@@ -1171,7 +1532,8 @@ class HonAppliance:
         of this object seeds the comparison silently. An empty answer is no read: both
         halves empty log nothing, and one half empty beside a full one leaves that
         half's keys last seen in the comparison (the next read is compared with the last
-        that said something). Never raises."""
+        that said something). A discarded maintenance answer comes here as the last
+        good one, so its cleaning maps do not move. Never raises."""
         try:
             if statistics:
                 self._statistics_half_logged = dict(statistics)
@@ -1194,7 +1556,14 @@ class HonAppliance:
         v2 is taken when it answers a map carrying at least one of the keys the app
         reads (`STATISTICS_KEYS`); an error, an empty answer or another shape falls
         back to v1 for good (`_statistics_v1_only`) and is named in
-        `statistics_source` (`empty`, `shape`, or the error's class name). An API without `load_statistics_v2` reads v1.
+        `statistics_source` (`empty`, `shape`, or the error's class name). A map that
+        carries `errorMessage` or `errorType` with a value is an error body the cloud
+        answered as a 200 (seen mixed with stale statistics at alternate polls, dump of
+        2026-11-08): it is discarded, the last v2 answer taken is handed back ({} before
+        one), the version stays v2, `statistics_source` says `rejected` and the cycle
+        log gets a row. Checked before the shape. A shaped answer whose
+        `programsCounter` is lower than the last one taken is discarded the same way,
+        as `stale` (`_statistics_stale`). An API without `load_statistics_v2` reads v1.
         """
         read_v2 = getattr(self.api, "load_statistics_v2", None)
         if (
@@ -1209,8 +1578,33 @@ class HonAppliance:
                 fallback = type(error).__name__
             else:
                 if isinstance(answer, dict) and answer:
+                    rejected = _statistics_error(answer)
+                    if rejected is not None:
+                        _LOGGER.debug(
+                            "Statistics v2 answered an error body for %s (%s): kept the last",
+                            self.appliance_type,
+                            rejected,
+                        )
+                        self._statistics_source = {
+                            "version": "v2", "fallback": None, "rejected": rejected,
+                        }
+                        self._log_rejected(rejected)
+                        return dict(self._statistics_kept)
                     if _statistics_shaped(answer):
+                        if self._statistics_stale(answer):
+                            _LOGGER.debug(
+                                "Statistics v2 answered a lower cycle counter for %s: "
+                                "kept the last",
+                                self.appliance_type,
+                            )
+                            self._statistics_source = {
+                                "version": "v2", "fallback": None, "rejected": "stale",
+                            }
+                            self._log_rejected("stale")
+                            return dict(self._statistics_kept)
                         self._statistics_source = {"version": "v2", "fallback": None}
+                        self._statistics_kept = dict(answer)
+                        self._statistics_stale_run = 0
                         return answer
                     fallback = "shape"
                 else:
@@ -1227,21 +1621,65 @@ class HonAppliance:
             self._statistics_source = {"version": "v1", "fallback": None}
         return await self.api.load_statistics(self)
 
+    def _statistics_stale(self, answer: Mapping[str, Any]) -> bool:
+        """Whether a v2 answer is an older version of the statistics held: both carry a
+        `programsCounter` that reads as a whole number and the answer's is lower (dump
+        of 2026-11-11, see `STALE_STATISTICS_LIMIT`). A counter absent or unreadable on
+        either side is not compared. The `STALE_STATISTICS_LIMIT`th such answer in a row
+        is not stale: the caller takes it, and it is the base from then on."""
+        counter = _as_int(answer.get("programsCounter"))
+        held = _as_int(self._statistics_kept.get("programsCounter"))
+        if counter is None or held is None or counter >= held:
+            return False
+        self._statistics_stale_run += 1
+        return self._statistics_stale_run < STALE_STATISTICS_LIMIT
+
+    def context_read_within(self, seconds: Optional[float] = None) -> bool:
+        """Whether the context was read less than `seconds` ago; by default the 5 s
+        under which `update()` does not read it again."""
+        if self._last_update is None:
+            return False
+        window = self._MINIMAL_UPDATE_INTERVAL if seconds is None else seconds
+        return self._last_update >= datetime.now() - timedelta(seconds=window)
+
+    def reuse_context(self, max_age: float) -> bool:
+        """Take the context read less than `max_age` s ago as this poll's (B7-6).
+
+        For the first poll, which used to read again the context the setup had just
+        read. What `update()` does around a read still runs on the context held: the
+        followed list, the settings sync (the setup's read is not followed by one) and
+        the follow of a new cycle, whose baseline the first poll sets. False, and
+        nothing done, when the last read is older or there was none.
+        """
+        if not self.context_read_within(max_age):
+            return False
+        follow = self.appliance_type in self._FOLLOWED_TYPES
+        if follow:
+            self._apply_followed_list()
+        self.sync_params_to_command("settings")
+        if follow:
+            self._follow_new_cycle()
+        return True
+
     async def update(self, force: bool = False) -> Optional[bool]:
         """Read the context, unless the last read is under 5 s old and not `force`d.
 
         Returns whether the answer was applied (False: a newer read's answer already
         was, see `load_attributes`), None when nothing was read.
         """
-        now = datetime.now()
-        min_age = now - timedelta(seconds=self._MINIMAL_UPDATE_INTERVAL)
-        if not (force or not self._last_update or self._last_update < min_age):
+        if not force and self.context_read_within():
             return None
-        self._last_update = now
+        # The read's own success stamps `_last_update` (`load_attributes`): a read that
+        # fails leaves the context as old as it was, so the next one is not skipped.
         follow = self.appliance_type in self._FOLLOWED_TYPES
         if follow:
             self._apply_followed_list()
+        before = self.mach_mode
         applied = await self.load_attributes(reason="cycle_read" if force else "poll")
+        if applied and self.cycle_edge(before) == "end":
+            # The end of a cycle seen by this read (no push told it first): the poll
+            # reads its counters next (B7-1).
+            self.ask_statistics()
         self.sync_params_to_command("settings")
         if follow:
             self._follow_new_cycle()
@@ -1317,18 +1755,30 @@ class HonAppliance:
             except Exception:  # noqa: BLE001 - the log must never cost the write
                 _LOGGER.debug("Cycle log failed", exc_info=True)
 
-    def sync_params_to_command(self, command_name: str) -> None:
+    def sync_params_to_command(
+        self, command_name: str, sent: Mapping[str, str | float] | None = None
+    ) -> None:
+        """Copy the shadow into `command_name`'s settings.
+
+        `sent`, the parameters of a command the cloud just accepted, stands in for a key
+        the shadow has no value for: `sync_payload_to_params` mirrors into the rows that
+        exist and creates none (PR #162 review).
+        """
         if not (command := self.commands.get(command_name)):
             return
+        sent = sent or {}
+        unsynced = _SHADOW_UNSYNCED.get(self.appliance_type.upper(), frozenset())
         for key in command.setting_keys:
-            if (
-                new := self.attributes.get("parameters", {}).get(key)
-            ) is None or new.value == "":
+            if key in unsynced:
+                continue
+            new = self.attributes.get("parameters", {}).get(key)
+            value = "" if new is None else new.value
+            if value == "" and (value := sent.get(key, "")) == "":
                 continue
             setting = command.settings.get(key)
             if setting is None:
                 continue
-            raw = str(new.value)
+            raw = str(value)
             try:
                 # Always assign as a STRING (range params included): the range
                 # setter runs str_to_float, which tries int() first, so a float

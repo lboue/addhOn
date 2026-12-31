@@ -138,6 +138,7 @@ def token_expiry(jwt: str) -> float | None:
 # cloud, so nothing in this lookup can be steered by a response.
 _CUSTOM_ATTRIBUTES = "custom_attributes"
 _PERSON_ACCOUNT_ID = "PersonAccountId"
+_COUNTRY = "Country"
 
 
 def token_person_account_id(jwt: str) -> str | None:
@@ -164,3 +165,40 @@ def token_person_account_id(jwt: str) -> str | None:
     custom = claims.get(_CUSTOM_ATTRIBUTES) if claims is not None else None
     value = custom.get(_PERSON_ACCOUNT_ID) if isinstance(custom, dict) else None
     return value if type(value) is str and value else None
+
+
+def token_country(jwt: str) -> str | None:
+    """The ``custom_attributes.Country`` claim of an id_token, trimmed, or None.
+
+    Where the hOn app takes the `country` it sends with its dashboard request
+    (`jwtCountry`, apk2 decomp.txt:3345958-3345995). Sent back to the same cloud, never
+    logged and never written to a diagnostics document.
+    """
+    claims = _jwt_claims(jwt)
+    custom = claims.get(_CUSTOM_ATTRIBUTES) if claims is not None else None
+    value = custom.get(_COUNTRY) if isinstance(custom, dict) else None
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+# The cognito token can live far less than the id token: 15 minutes against 8 hours on
+# a live CIAM sign-in (2026-11-27, apk2/analysis/repo-esterni-2026-11-27/E-ciam-login.md
+# section 7). The renewal follows whichever ends first, 60 s ahead of the cognito one
+# (owner's decision of 2026-11-27); the id token keeps its own margin.
+COGNITO_SKEW_SECONDS = 60
+
+
+def renewal_due(now: float, id_deadline: float, id_skew: float, cognito_token: str) -> bool:
+    """Whether the tokens need renewing: the id token within `id_skew` of
+    `id_deadline`, or the cognito token within COGNITO_SKEW_SECONDS of its own `exp`."""
+    due = id_deadline - id_skew
+    cognito = token_expiry(cognito_token)
+    if cognito is not None:
+        due = min(due, cognito - COGNITO_SKEW_SECONDS)
+    return now >= due
+
+
+def tokens_expired(now: float, id_deadline: float, cognito_token: str) -> bool:
+    """Whether the id token or the cognito token is past its end."""
+    cognito = token_expiry(cognito_token)
+    end = id_deadline if cognito is None else min(id_deadline, cognito)
+    return now >= end

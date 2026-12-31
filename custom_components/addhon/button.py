@@ -54,6 +54,7 @@ from .program_options import (
     is_half_load_with_diverter,
 )
 from .ref_programs import download_codes
+from .remote_control import raise_if_start_blocked, start_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -210,6 +211,18 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                 translation_domain=DOMAIN,
                 translation_key="appliance_or_client_unavailable",
             )
+        # Remote control switched off on the panel ("0"): the app disables its start
+        # button, so the start is refused before anything is touched or sent. Stop is
+        # never gated.
+        if self._command_name == "startProgram":
+            start_type = self._appliance_data.get("type")
+            if start_blocked(start_type, self._get_attr):
+                _LOGGER.debug(
+                    "Button debug: start refused, remote control off id=%s type=%s",
+                    redact_id(self._appliance_id),
+                    start_type,
+                )
+                raise_if_start_blocked(start_type, self._get_attr)
 
         # Start: we apply the program chosen from the select (if present).
         # We read it here on the HA event loop and pass it into _inner.
@@ -386,8 +399,11 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         if washer_start
                         else pending_options
                     )
+                    applied: list[str] = []
+                    # The range minimums a "0" drying value lowered, given back below.
+                    lowered: dict[str, float] = {}
                     if options:
-                        applied = apply_pending_options(params, options)
+                        applied = apply_pending_options(params, options, lowered)
                         _LOGGER.debug(
                             "Button debug: applied %d/%d program options %s",
                             len(applied),
@@ -430,7 +446,17 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         label = program_labels.label(appliance_type, slug)
                         if label:
                             send_kwargs["program_label"] = label
+                    # Issue #142: a drying time the user put to "0" in Home Assistant is a
+                    # choice the engine keeps. Passed only then, like the label above.
+                    if "dryTime" in applied:
+                        send_kwargs["chosen_options"] = frozenset(applied)
                     await command.send(**send_kwargs)
+                    # Sent: the "0" stays in the category (what was started), the range
+                    # gets its minimum back -- the drying-time select enumerates from it,
+                    # and a later apply validates against it. Written directly, not
+                    # through the value setter, which would refuse the "0" now in there.
+                    for name, minimum in lowered.items():
+                        params[name].min = minimum
                     rollback.clear()  # sent: nothing to roll back
                     _LOGGER.debug("Button debug: command '%s' send completed", self._command_name)
 

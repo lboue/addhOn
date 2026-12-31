@@ -15,6 +15,7 @@ import asyncio
 import concurrent.futures
 import json
 import sys
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -279,6 +280,8 @@ class CreatePathTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -407,6 +410,8 @@ class CreatePathTest(unittest.TestCase):
                 self.result = result
                 self.error = error
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 if self.error is not None:
                     raise self.error
@@ -477,6 +482,8 @@ class CreatePathTest(unittest.TestCase):
         class Api:
             def __init__(self) -> None:
                 self.started = asyncio.Event()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 self.started.set()
@@ -680,6 +687,8 @@ class CreatePathTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -737,6 +746,38 @@ class PublishReceivedTest(unittest.TestCase):
         self.assertEqual(app.attributes["parameters"]["temp"].updated,
                          {"parName": "temp", "parValue": "5"})
         self.assertEqual(app.synced, ["settings"])
+        self.assertEqual(hon.notified, 1)
+
+    def test_every_appliance_of_the_topic_takes_the_push(self) -> None:
+        # A multi-zone appliance: zone clones first, base last, all on the MAC's topics.
+        # The base is the device that used to wait for the poll.
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        zone1, zone2, base = (FakeAppliance(topic) for _ in range(3))
+        other = FakeAppliance("haier/things/OTHER/event/appliancestatus/update")
+        hon = FakeHon([zone1, zone2, base, other])
+        m = NativeMqttClient(hon, "MID")
+        m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]}))
+        for app in (zone1, zone2, base):
+            self.assertEqual(app.attributes["parameters"]["temp"].updated,
+                             {"parName": "temp", "parValue": "5"})
+            self.assertEqual(app.synced, ["settings"])
+        self.assertIsNone(other.attributes["parameters"]["temp"].updated)
+        self.assertEqual(hon.notified, 1)
+
+    def test_one_failing_appliance_leaves_the_others_their_push(self) -> None:
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        broken, base = FakeAppliance(topic), FakeAppliance(topic)
+
+        def boom(_value) -> None:
+            raise RuntimeError("engine update failed")
+
+        broken.attributes["parameters"]["temp"].update = boom
+        hon = FakeHon([broken, base])
+        m = NativeMqttClient(hon, "MID")
+        with self.assertLogs(self._LOGGER_NAME, level="WARNING"):
+            m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]}))
+        self.assertEqual(base.attributes["parameters"]["temp"].updated,
+                         {"parName": "temp", "parValue": "5"})
         self.assertEqual(hon.notified, 1)
 
     def test_appliancestatus_derives_before_notifying(self) -> None:
@@ -1441,6 +1482,8 @@ class StartReconnectTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -1520,6 +1563,155 @@ class WatchdogThresholdTest(unittest.TestCase):
         # A healthy tick before the threshold resets the counter, so two down ticks on
         # either side of it never reach three-in-a-row -> no rebuild.
         self.assertEqual(self._rebuilds_for([False, False, True, False, False]), 0)
+
+
+def _connect_failure(reason_code):
+    """A LifecycleConnectFailureData double: a CONNACK with `reason_code`, or none."""
+    connack = None if reason_code is None else types.SimpleNamespace(reason_code=reason_code)
+    return types.SimpleNamespace(connack_packet=connack, exception=None)
+
+
+class RefusedTokenTest(unittest.TestCase):
+    """A CONNACK that refuses the token: rebuild at once, after a forced refresh.
+
+    0x86 Bad User Name or Password and 0x87 Not authorized refuse the token the client
+    was signed with. awscrt's own auto-reconnect would present it again, so the watchdog
+    skips its grace, and the rebuild refreshes the refused generation through the
+    connection's single-flighted recovery before it signs the new client.
+    """
+
+    def test_only_the_credential_codes_count_as_refused(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        for code, refused in ((0x86, True), (0x87, True), (0x80, False),
+                              (0x88, False), (None, False), ("x", False)):
+            with self.subTest(code=code):
+                self.assertIs(refused, mod._refuses_credentials(_connect_failure(code)))
+        self.assertFalse(mod._refuses_credentials(types.SimpleNamespace()))
+
+    def test_a_refusal_records_the_generation_that_signed_the_client(self) -> None:
+        m = NativeMqttClient(FakeHon([]), "MID")
+        m._generation = 2
+        m._token_generation = 7
+        m._on_link_failed(_connect_failure(0x87), generation=2)
+        self.assertEqual(7, m._refused_generation)
+        self.assertFalse(m._connection)
+
+    def test_other_failures_and_stale_clients_record_nothing(self) -> None:
+        m = NativeMqttClient(FakeHon([]), "MID")
+        m._generation = 2
+        m._token_generation = 7
+        m._on_link_failed(_connect_failure(0x80), generation=2)
+        m._on_link_failed(_connect_failure(0x87), generation=1)  # an old client's
+        self.assertIsNone(m._refused_generation)
+
+    def test_the_watchdog_rebuilds_on_the_first_tick_after_a_refusal(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        m = NativeMqttClient(FakeHon([]), "MID")
+        starts = []
+        ticks = [False]
+
+        async def fake_start():
+            starts.append(m._refused_generation)
+            m._refused_generation = None
+
+        async def fake_sleep(_interval):
+            if not ticks:
+                raise asyncio.CancelledError
+            m._connection = ticks.pop(0)
+            m._refused_generation = 3
+
+        async def noop_sub():
+            return None
+
+        m._start = fake_start  # type: ignore[assignment]
+        m._subscribe_missing = noop_sub  # type: ignore[assignment]
+        real_sleep = mod.asyncio.sleep
+        mod.asyncio.sleep = fake_sleep
+        try:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(m._watchdog())
+            except asyncio.CancelledError:
+                pass
+            finally:
+                loop.close()
+        finally:
+            mod.asyncio.sleep = real_sleep
+        self.assertEqual([3], starts)  # one down tick, below the grace of 3, rebuilt
+
+    def _api(self, generation: int, *, rotates: bool):
+        class FakeAuth:
+            id_token = "IDT"
+
+        class FakeApi:
+            auth = FakeAuth()
+            refresh_generation = generation
+            refreshed: list = []
+
+            async def refresh_after_rejection(self, gen_at_send):
+                self.refreshed.append(gen_at_send)
+                if rotates:
+                    self.refresh_generation += 1
+
+            async def load_aws_token(self):
+                return "SIGNED"
+
+        return FakeApi()
+
+    def _start(self, api, refused):
+        import awsiot
+
+        built: list = []
+
+        class FakeClient:
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        def fake_builder(**kwargs):
+            built.append(kwargs)
+            return FakeClient()
+
+        awsiot.mqtt5_client_builder.websockets_with_custom_authorizer = fake_builder
+        hon = FakeHon([])
+        hon.api = api
+        m = NativeMqttClient(hon, "MID")
+        m._refused_generation = refused
+
+        async def body():
+            await m._start()
+
+        return m, built, body
+
+    def test_the_rebuild_refreshes_the_refused_generation_first(self) -> None:
+        api = self._api(4, rotates=True)
+        m, built, body = self._start(api, refused=4)
+        _run(body())
+        self.assertEqual([4], api.refreshed)
+        self.assertIsNone(m._refused_generation)
+        self.assertEqual(5, m._token_generation)  # the client is signed with the new one
+        self.assertEqual(1, len(built))
+
+    def test_a_refresh_that_rotates_nothing_backs_off_and_keeps_the_refusal(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        api = self._api(4, rotates=False)
+        m, built, body = self._start(api, refused=4)
+        with self.assertRaises(mod.MqttStartupUnavailable):
+            _run(body())
+        self.assertEqual(4, m._refused_generation)
+        self.assertEqual([], built)  # nothing signed with the refused token
+
+    def test_a_rebuild_without_refusal_refreshes_nothing(self) -> None:
+        api = self._api(4, rotates=True)
+        m, built, body = self._start(api, refused=None)
+        _run(body())
+        self.assertEqual([], api.refreshed)
+        self.assertEqual(4, m._token_generation)
 
 
 class StaleLifecycleCallbackTest(unittest.TestCase):
@@ -1757,6 +1949,8 @@ class StartGenerationWiringTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -1814,6 +2008,8 @@ class StartGenerationWiringTest(unittest.TestCase):
 
         class FakeApi:
             auth = FakeAuth()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 return "SIGNED"
@@ -1968,6 +2164,179 @@ class WatchdogResilienceTest(unittest.TestCase):
 
         self._drive([False] * 7, structural_failure)
         self.assertEqual(len(starts), 1)
+
+
+class SubscribeRefusedTest(unittest.TestCase):
+    """awscrt resolves the subscribe future even when the SUBACK refuses the topic:
+    the reason code (128 and above) is the only evidence. A refused topic is asked
+    three times per connection, as app 2.33.5 does, then left until the next one."""
+
+    def _client(self, script: dict):
+        """`script`: {topic: [reason codes in order, the last one repeating]}; a
+        code "stall" is a SUBACK that never comes."""
+        import awscrt
+        awscrt.mqtt5.SubscribePacket = lambda subs: ("pkt", subs)
+        awscrt.mqtt5.Subscription = lambda topic: topic
+        asked: list = []
+
+        class C:
+            def subscribe(self, packet):
+                topic = packet[1][0]
+                asked.append(topic)
+                codes = script[topic]
+                code = codes.pop(0) if len(codes) > 1 else codes[0]
+                fut: concurrent.futures.Future = concurrent.futures.Future()
+                if code != "stall":
+                    fut.set_result(types.SimpleNamespace(reason_codes=[code]))
+                return fut
+
+        m = NativeMqttClient(FakeHon([FakeAppliance(t) for t in script]), "MID")
+        m._client = C()
+        return m, asked
+
+    def _passes(self, m, count: int) -> list:
+        with self.assertLogs(mqtt_module._LOGGER, "DEBUG") as logs:
+            mqtt_module._LOGGER.debug("start")
+            for _ in range(count):
+                _run(m._subscribe_missing())
+        return logs.records
+
+    @staticmethod
+    def _warnings(records) -> list:
+        return [r.getMessage() for r in records if r.levelname == "WARNING"]
+
+    def _watch(self, m, ticks: int):
+        """The real watchdog for `ticks` passes over a connection reported up."""
+        starts: list = []
+        intervals: list = []
+
+        async def fake_sleep(interval):
+            intervals.append(interval)
+            if len(intervals) > ticks:
+                raise asyncio.CancelledError
+            m._connection = True
+
+        async def start():
+            starts.append(True)
+
+        m._start = start  # type: ignore[assignment]
+        with patch.object(mqtt_module.asyncio, "sleep", fake_sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                _run(m._watchdog())
+        return starts, intervals
+
+    def test_one_topic_refused_for_good_is_asked_three_times(self) -> None:
+        m, asked = self._client({"ok": [0], "refused": [135], "qos1": [1]})
+        records = self._passes(m, 6)
+        self.assertEqual(m._subscribed_topics_set, {"ok", "qos1"})
+        self.assertEqual(asked.count("refused"), 3)
+        self.assertEqual(len(self._warnings(records)), 1)
+        self.assertIn("135", self._warnings(records)[0])
+        attempts = [r for r in records if r.levelname == "DEBUG" and "135" in r.getMessage()]
+        self.assertEqual(len(attempts), 2)
+
+    def test_all_topics_refused_never_rebuild_the_client(self) -> None:
+        m, asked = self._client({"a": [128], "b": [135]})
+        with self.assertLogs(mqtt_module._LOGGER, "DEBUG") as logs:
+            starts, intervals = self._watch(m, 12)
+        self.assertEqual(starts, [])
+        self.assertEqual((asked.count("a"), asked.count("b")), (3, 3))
+        self.assertEqual(len(self._warnings(logs.records)), 2)
+        self.assertEqual(set(intervals), {mqtt_module._WATCHDOG_INTERVAL})
+
+    def test_a_refusal_that_passes_at_the_second_attempt_warns_nothing(self) -> None:
+        m, asked = self._client({"t": [135, 0]})
+        records = self._passes(m, 4)
+        self.assertEqual(m._subscribed_topics_set, {"t"})
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(self._warnings(records), [])
+
+    def test_a_new_connection_starts_from_zero(self) -> None:
+        for lifecycle in ("_on_link_dropped", "_on_link_failed", "_stop_client"):
+            with self.subTest(lifecycle):
+                m, asked = self._client({"t": [135]})
+                self._passes(m, 5)
+                self.assertEqual(len(asked), 3)
+                client = m._client
+                if lifecycle == "_stop_client":
+                    m._stop_client()
+                    m._client = client
+                else:
+                    getattr(m, lifecycle)(None, m._generation)
+                records = self._passes(m, 5)
+                self.assertEqual(len(asked), 6)
+                self.assertEqual(len(self._warnings(records)), 1)
+
+    def test_a_stall_still_warns_each_time_and_rebuilds(self) -> None:
+        for script in ({"t": ["stall"]}, {"t": ["stall"], "refused": [135]}):
+            with self.subTest(topics=sorted(script)):
+                m, asked = self._client(script)
+                with patch.object(mqtt_module, "_SUBSCRIBE_TIMEOUT", 0.001):
+                    with self.assertLogs(mqtt_module._LOGGER, "DEBUG") as logs:
+                        starts, _ = self._watch(m, 4)
+                self.assertEqual(starts, [True])
+                stalls = [w for w in self._warnings(logs.records) if "subscribe failed" in w]
+                self.assertEqual(len(stalls), asked.count("t"))
+                self.assertGreaterEqual(len(stalls), 4)
+
+    def _late_refusal(self, before_answer=lambda m: None):
+        """A client whose first SUBACK (135) comes later, from another thread, as
+        awscrt's does; the next ones are immediate."""
+        m, asked = self._client({"t": [135]})
+        immediate = m._client.subscribe
+        timers: list = []
+
+        def subscribe(packet):
+            if timers:
+                return immediate(packet)
+            asked.append(packet[1][0])
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+
+            def answer() -> None:
+                before_answer(m)
+                fut.set_result(types.SimpleNamespace(reason_codes=[135]))
+
+            timers.append(threading.Timer(0.02, answer))
+            timers[0].start()
+            return fut
+
+        m._client.subscribe = subscribe
+        return m, asked
+
+    def test_a_refusal_answered_later_from_another_thread_is_seen(self) -> None:
+        m, asked = self._late_refusal()
+        _run(m._subscribe_missing())
+        self.assertEqual(m._subscribed_topics_set, set())
+        self.assertEqual(m._refusals, {"t": 1})
+        self._passes(m, 4)
+        self.assertEqual(len(asked), 3)
+
+    def test_a_refusal_of_a_connection_lost_meanwhile_does_not_count(self) -> None:
+        def drop_and_reconnect(m) -> None:
+            m._on_link_dropped(None, m._generation)
+            m._on_link_up(None, m._generation)
+
+        m, asked = self._late_refusal(drop_and_reconnect)
+        _run(m._subscribe_missing())
+        self.assertEqual(m._refusals, {})
+        self._passes(m, 5)
+        # The one in flight, then three of the new connection.
+        self.assertEqual(len(asked), 4)
+
+    def test_only_refusals_of_the_current_connection_are_an_answer(self) -> None:
+        # The watchdog reads True as "the connection is alive" and resets its counters.
+        def drop_and_reconnect(m) -> None:
+            m._on_link_dropped(None, m._generation)
+            m._on_link_up(None, m._generation)
+
+        m, _ = self._late_refusal(drop_and_reconnect)
+        self.assertFalse(_run(m._subscribe_missing()))
+        self.assertTrue(_run(m._subscribe_missing()))
+
+    def test_a_reason_code_awscrt_does_not_know_is_not_a_refusal(self) -> None:
+        m, _ = self._client({"t": [None]})
+        _run(m._subscribe_missing())
+        self.assertEqual(m._subscribed_topics_set, {"t"})
 
 
 class SubscribeNonBlockingTest(unittest.TestCase):
@@ -2461,6 +2830,8 @@ class SubscribedFlagLifecycleTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -2498,6 +2869,8 @@ class SubscribedFlagLifecycleTest(unittest.TestCase):
 
         class FakeApi:
             auth = FakeAuth()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 return "SIGNED"

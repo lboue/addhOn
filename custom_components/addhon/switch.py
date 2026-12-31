@@ -14,8 +14,24 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 
-from .ac_command import async_send_settings, settings_param
+from .ac_command import (
+    ac_switch_withheld,
+    async_send_settings,
+    program_settings,
+    settings_param,
+    with_flag_companions,
+)
+from .ac_eco import (
+    ECO_VALUE_KEYS,
+    any_program_declares_eco,
+    current_program,
+    eco_overrides,
+    eco_shown,
+    program_category,
+)
+from .client.engine.appliance import shadow_unsynced
 from .base_entity import HonAccountEntity, HonBaseEntity, coordinator_data_map
 from .air_purifier import (
     AirPurifierCapabilities,
@@ -46,7 +62,7 @@ from .const import (
     WM_ATTR_STATUS,
 )
 from .debug_utils import redact_id
-from .hon_commands import command_param
+from .hon_commands import action_turn, command_param
 from .hpwh import (
     HPWH_SCHEDULE_LOCK_STORE,
     HPWH_STERILIZATION_KEYS,
@@ -96,20 +112,20 @@ class HonSettingsSwitchDescription:
     `sparse_command` picks the WRITE CHANNEL, and it is the whole reason this class
     is still shared by three appliance families:
 
-    * None (air conditioner, wine cooler) -- the legacy sender, which applies the
-      value to the whole `settings` command and transmits EVERY parameter of its
-      `parameters` group. That is what those two have always done and what their
-      devices are known to accept; the AC in particular NEEDS the full group,
-      because `ac_command.sanitize_wind_direction` fixes sibling parameters on the
-      way out and a sparse payload would leave them unfixed on the device.
-    * a command name (cooker hood) -- one SPARSE patch through the transactional
-      dispatcher, carrying this parameter alone plus whatever the live schema marks
-      mandatory. The hood's `settings` group also holds `clockHH`/`clockMM`/
-      `clockSS`, which the device does NOT mirror into its shadow: nothing can ever
-      refresh them, they sit at the 0 the schema loaded, and a full-group send
-      therefore resets the hood's clock on every light or timer toggle. It also
-      restates `filterCleaningAlarmStatus="1"`. Same family of bug as the wine
-      cooler's #62, found before a user had to report it.
+    * None (air conditioner) -- the legacy sender, which applies the value to the
+      whole `settings` command and transmits EVERY parameter of its `parameters`
+      group. That is what it has always done and what the device is known to
+      accept; the AC NEEDS the full group, because
+      `ac_command.sanitize_wind_direction` fixes sibling parameters on the way out
+      and a sparse payload would leave them unfixed on the device.
+    * a command name (cooker hood, wine cooler) -- one SPARSE patch through the
+      transactional dispatcher, carrying this parameter alone plus whatever the live
+      schema marks mandatory. The hood's `settings` group also holds `clockHH`/
+      `clockMM`/`clockSS`, which the device does NOT mirror into its shadow: nothing
+      can ever refresh them, they sit at the 0 the schema loaded, and a full-group
+      send therefore resets the hood's clock on every light or timer toggle. It also
+      restates `filterCleaningAlarmStatus="1"`. The wine cooler's light was the same
+      bug (#62): the whole group put both zone setpoints back on the wire with it.
 
     The channel is a FIELD and not a subclass because the read half, the gating, the
     unique_id and the state mapping are identical for all three; only the sender
@@ -120,6 +136,9 @@ class HonSettingsSwitchDescription:
     param: str
     icon: str | None = None
     sparse_command: str | None = None
+    # True when the parameter's 1 means the switch is OFF: the AC `echoStatus`, where
+    # 1 silences the key beep (#152, verified on the unit by the reporter 2026-12-01).
+    inverted: bool = False
 
 
 # AC switches: 0/1 parameters confirmed in the settings command of Roberto's AC.
@@ -127,7 +146,11 @@ class HonSettingsSwitchDescription:
 _AC_SWITCHES: tuple[HonSettingsSwitchDescription, ...] = (
     HonSettingsSwitchDescription(key="sleep", param="silentSleepStatus", icon="mdi:power-sleep"),
     HonSettingsSwitchDescription(key="mute", param="muteStatus", icon="mdi:volume-off"),
-    HonSettingsSwitchDescription(key="eco", param="echoStatus", icon="mdi:leaf"),
+    # echoStatus is the key beep (#152): named so since 2026-12-01; the key stays for
+    # the unique_id. 0 = the unit beeps, 1 = silent, hence inverted. The ECO mode of the
+    # app is HonAcEcoModeSwitch.
+    HonSettingsSwitchDescription(key="eco", param="echoStatus", icon="mdi:volume-high",
+                                 inverted=True),
     HonSettingsSwitchDescription(key="rapid", param="rapidMode", icon="mdi:fan-plus"),
     HonSettingsSwitchDescription(key="health", param="healthMode", icon="mdi:heart-pulse"),
     HonSettingsSwitchDescription(key="self_clean", param="selfCleaningStatus", icon="mdi:spray-bottle"),
@@ -147,8 +170,21 @@ _AC_SWITCHES: tuple[HonSettingsSwitchDescription, ...] = (
 # Wine cooler (WC) switches: interior light. Ground-truthed on a real HWS77GDAU1 (discussion
 # #62): the settings command carries lightStatus as range[0,1] (writable). Capability-gated
 # like the AC switches, so a WC without a writable lightStatus creates no entity.
+#
+# SPARSE, as the hOn app sends it: its wine-cellar light body carries `lightStatus` and
+# nothing else in `parameters`, with the `setParameters` ancillaries (apk2
+# decomp.txt:2979215-2979290, `getLightCommandPayload` @2086990). The whole group used to
+# go out with it, so every toggle also restated both zone setpoints from the shadow,
+# which on the HWS77 can hold a value the cellar refused (#62). The app's body inherits
+# `commandName: startProgram` from its generic builder; that is not followed: the light
+# stays on `settings`, the command hon-revived proved live with `lightStatus` alone.
 _WC_SWITCHES: tuple[HonSettingsSwitchDescription, ...] = (
-    HonSettingsSwitchDescription(key="light", param="lightStatus", icon="mdi:lightbulb"),
+    HonSettingsSwitchDescription(
+        key="light",
+        param="lightStatus",
+        icon="mdi:lightbulb",
+        sparse_command="settings",
+    ),
 )
 
 
@@ -165,7 +201,7 @@ _WC_SWITCHES: tuple[HonSettingsSwitchDescription, ...] = (
 #
 # Both are SPARSE (see `sparse_command` above): the hood's `settings` group carries
 # three clock fields the device never mirrors back, so the full-group send the AC
-# and the wine cooler use would zero the hood's clock on every toggle.
+# uses would zero the hood's clock on every toggle.
 #
 # The hood's THIRD switch, power, is deliberately not in this table: it writes
 # `onOffStatus`, which the `settings` command does not declare, and it needs one
@@ -369,7 +405,8 @@ class HonProgramOptionSwitchDescription:
 # Candidate program-option switches (decomp/andre0512 superset), capability-gated by the
 # device's startProgram schema (a param that is fixed / single-value on the model creates
 # NO entity, so no "No disponible" clutter). WM/WD vs TD families are kept distinct
-# (anticrease is the WM/WD opt-toggle; antiCreaseTime is the TD timed variant).
+# (anticrease is the WM/WD opt-toggle; antiCreaseTime is the TD timed variant, and the
+# CHG dryers of issue #142 carry the plain `anticrease` under a row of their own).
 _WASH_TYPES = (APPLIANCE_WM, APPLIANCE_WD)
 _DRY_TYPES = (APPLIANCE_TD,)
 # Dishwasher (issue #106). Its own family rather than a member of `_WASH_TYPES`: the
@@ -401,6 +438,15 @@ _PROGRAM_OPTION_SWITCHES: tuple[HonProgramOptionSwitchDescription, ...] = (
     # the user's choice on three washers of two brands.
     HonProgramOptionSwitchDescription(key="permanent_press", param="permanentPressStatus", types=(*_WASH_TYPES, *_DRY_TYPES), icon="mdi:tshirt-crew-outline"),
     HonProgramOptionSwitchDescription(key="anti_crease_time", param="antiCreaseTime", types=_DRY_TYPES, icon="mdi:tshirt-crew"),
+    # Dryers of the CHG platform (issue #142, HLE H9A3TE-80/N) carry the plain 0/1
+    # `anticrease` instead of the timed `antiCreaseTime`, next to `bestIroning`: settable
+    # in 27 programmes out of 51 on that dryer, and the same pair on the two CHG dryers of
+    # hon-test-data, where no model has both anti-crease names. A row of its own rather
+    # than TD in the washer row above, so that the washers keep their switch enabled
+    # while the dryer's is offered disabled. The app makes the two exclusive
+    # (`EXCLUSIVE_OPTION_GROUPS` in program_options.py).
+    HonProgramOptionSwitchDescription(key="anticrease", param="anticrease", types=_DRY_TYPES, icon="mdi:tshirt-crew", enabled_default=False),
+    HonProgramOptionSwitchDescription(key="best_ironing", param="bestIroning", types=_DRY_TYPES, icon="mdi:iron", enabled_default=False),
     # Washer options of the newer schemas (issue #112), each sent by the official app as
     # the user's choice (command history of two reporters) and each in the app's option
     # registry for washers (apk2 decomp.txt:994341, 995034, 994832). None of them takes
@@ -594,8 +640,15 @@ def _appliance_switches(
             # capability-gate: only if the parameter exists in the settings command
             if settings_param(appliance, desc.param) is None:
                 continue
+            # Not where the schema withholds it (`AC_WITHHELD_SWITCHES`); the cleanup
+            # in __init__ removes it there.
+            if app_type == APPLIANCE_AC and ac_switch_withheld(appliance, desc.key):
+                continue
             found.append(HonSettingsSwitch(coordinator, appliance_id, desc, client))
             created.append(desc.key)
+        if app_type == APPLIANCE_AC and HonAcEcoModeSwitch.supports(appliance):
+            found.append(HonAcEcoModeSwitch(coordinator, appliance_id, client))
+            created.append(HonAcEcoModeSwitch.KEY)
         _LOGGER.debug(
             "Switch debug: settings switches '%s' id=%s type=%s -> %d %s",
             redact_id(data.get("name"), appliance_id), redact_id(appliance_id),
@@ -788,6 +841,17 @@ class HonHeatPumpSterilizationSwitch(HonBaseEntity, SwitchEntity):
         await self._async_request_command_refresh()
 
 
+# A paused end-of-cycle tumbling on the washers. The app's `getApplianceStatus`
+# (apk2 decomp.txt @1022970-1023016) reads PAUSE on an HQD washer-dryer whose
+# `machMode` is END_MODE (7), whose phase is TUMBLING (`prPhase` 20 on the HQD table)
+# and whose `pause` is '1'. Seen on a real HQD washer: a Pause from Home Assistant in
+# phase 20 stops the tumbling, the push turns `pause` 0 -> 1 and `machMode` stays 7.
+# `pause` alone is no evidence: it stays '1' after a Stop and at rest (`machMode` 1).
+_PAUSED_TUMBLING_TYPES = frozenset({"WM", "WD"})
+_PAUSED_TUMBLING_MODE = "7"
+_PAUSED_TUMBLING_PHASE = "20"
+
+
 class HonWashingMachinePauseSwitch(HonBaseEntity, SwitchEntity):
     """Switch to pause / resume the washer program."""
 
@@ -803,7 +867,7 @@ class HonWashingMachinePauseSwitch(HonBaseEntity, SwitchEntity):
     def is_on(self) -> bool:
         val = self._get_attr(WM_ATTR_STATUS, "0")
         # machMode 3 = PAUSE_MODE (2 = EXECUTION/running) per the app's MachineMode enum.
-        is_paused = str(val) == "3"
+        is_paused = str(val) == "3" or self._tumbling_paused(val)
         _LOGGER.debug(
             "Switch debug: is_on '%s' id=%s machMode=%s -> %s",
             redact_id(self._attr_unique_id, self._appliance_id),
@@ -812,6 +876,16 @@ class HonWashingMachinePauseSwitch(HonBaseEntity, SwitchEntity):
             is_paused,
         )
         return is_paused
+
+    def _tumbling_paused(self, mach_mode) -> bool:
+        """True while the end-of-cycle tumbling of a washer is paused (see above)."""
+        if self._appliance_data.get("type") not in _PAUSED_TUMBLING_TYPES:
+            return False
+        return (
+            normalize_code(mach_mode) == _PAUSED_TUMBLING_MODE
+            and normalize_code(self._get_attr("prPhase")) == _PAUSED_TUMBLING_PHASE
+            and normalize_code(self._get_attr("pause")) == "1"
+        )
 
     async def _send_pause_command(self, command_name: str, pause_value: str) -> None:
         appliance = self._appliance
@@ -1285,20 +1359,36 @@ class HonRefModeSwitch(HonBaseEntity, SwitchEntity):
             ) from err
 
 
-class HonSettingsSwitch(HonBaseEntity, SwitchEntity):
+class _WrittenValueData(ExtraStoredData):
+    """The value Home Assistant last wrote to an unsynced settings key, kept for the next start."""
+
+    def __init__(self, written: str) -> None:
+        self.written = written
+
+    def as_dict(self) -> dict[str, str]:
+        return {"written": self.written}
+
+
+class HonSettingsSwitch(HonBaseEntity, SwitchEntity, RestoreEntity):
     """Boolean switch on a parameter of the `settings` command.
 
     Serves the air conditioner toggles, the wine-cooler interior light and the cooker
     hood's light and delayed switch-off: all write a 0/1 parameter of the same
-    `settings` command and read it back via _get_attr. They differ only in the write
+    `settings` command and read it back from the shadow via _get_attr, except a key the
+    engine never syncs from the shadow (the AC `echoStatus`, issue #152), which is read
+    from the `settings` command instead (see `_readback`) and whose last written value
+    survives a restart (see `async_added_to_hass`). They differ only in the write
     CHANNEL, which `HonSettingsSwitchDescription.sparse_command` selects and
-    `_set_param` branches on once -- see that class for why the hood cannot use the
-    full-group sender the other two need.
+    `_set_param` branches on once -- see that class for why the hood and the wine
+    cooler cannot use the full-group sender the air conditioner needs.
     """
 
     def __init__(self, coordinator, appliance_id: str, description: HonSettingsSwitchDescription, client=None) -> None:
         super().__init__(coordinator, appliance_id, client)
         self._desc = description
+        # The value this switch last wrote, kept only for a key the engine never syncs
+        # from the shadow: the one thing that can put it back after a restart.
+        self._written: str | None = None
         self._attr_translation_key = description.key
         self._attr_unique_id = f"{appliance_id}_{description.key}"
         if description.icon:
@@ -1308,23 +1398,70 @@ class HonSettingsSwitch(HonBaseEntity, SwitchEntity):
             redact_id(self._attr_unique_id, appliance_id), redact_id(appliance_id), description.param,
         )
 
+    def _unsynced(self) -> bool:
+        return shadow_unsynced(self._appliance_data.get("type"), self._desc.param)
+
+    async def async_added_to_hass(self) -> None:
+        # Issue #152: the AC `echoStatus` shadow never follows the unit, so after a
+        # restart the `settings` command holds the schema default, and the next send
+        # (a temperature, another switch) would write it back to the unit. The value
+        # Home Assistant last wrote goes back into the command first; a value it never
+        # wrote is not invented.
+        if self._unsynced():
+            last = await self.async_get_last_extra_data()
+            written = (last.as_dict() if last is not None else {}).get("written")
+            param = settings_param(self._appliance, self._desc.param)
+            if written in ("0", "1") and param is not None:
+                try:
+                    param.value = written
+                    self._written = written
+                except ValueError:
+                    _LOGGER.debug(
+                        "Switch debug: %s=%s not restored id=%s",
+                        self._desc.param, written, redact_id(self._appliance_id),
+                    )
+        await super().async_added_to_hass()
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        return _WrittenValueData(self._written) if self._written is not None else None
+
     @property
     def is_on(self) -> bool | None:
-        # Read the mirrored shadow value only. A settings-command param that the device
-        # does not mirror into the shadow is refreshed only at load time / by our own
+        # Read the mirrored shadow value only, except a key the shadow never follows (the
+        # AC `echoStatus`, #152), read from the command that holds Home Assistant's last
+        # write, kept across a restart (see `_readback`). A settings-command param that the
+        # device does not mirror into the shadow is refreshed only at load time / by our own
         # writes (sync_params_to_command skips shadow-absent keys), so falling back to the
         # command value would manufacture a confidently-stale state; honest unknown (None)
         # is correct. The real WC/AC mirror lightStatus, so this returns a value in practice.
-        raw = self._get_attr(self._desc.param)
-        if raw is None:
+        # A value other than 0/1 is unknown too: read as off it would turn into on once
+        # the switch is inverted (the AC key beep, #152).
+        raw = self._readback()
+        if raw is None or str(raw) not in ("0", "1"):
             return None
-        return str(raw) == "1"
+        return (str(raw) == "1") != self._desc.inverted
+
+    def _readback(self):
+        """The raw value the switch state is read from, or None when unknown.
+
+        The shadow attribute (via _get_attr) for every parameter, except a key the
+        engine never syncs from the shadow (`shadow_unsynced`; issue #152: the AC
+        `echoStatus`, whose shadow stays frozen after a delivered write). That key is
+        read from the `settings` command, which holds what Home Assistant last wrote,
+        kept across a restart, or the schema default when it never wrote one, and is
+        what the next send carries.
+        """
+        if not self._unsynced():
+            return self._get_attr(self._desc.param)
+        param = settings_param(self._appliance, self._desc.param)
+        return getattr(param, "value", None) if param is not None else None
 
     async def async_turn_on(self, **kwargs) -> None:
-        await self._set_param("1")
+        await self._set_param("0" if self._desc.inverted else "1")
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self._set_param("0")
+        await self._set_param("1" if self._desc.inverted else "0")
 
     async def _set_param(self, value: str) -> None:
         appliance = self._appliance
@@ -1342,12 +1479,18 @@ class HonSettingsSwitch(HonBaseEntity, SwitchEntity):
                 param, value, redact_id(self._appliance_id), sparse_command,
             )
             if sparse_command is None:
-                # AC and wine cooler: unchanged. The whole `settings` group goes out,
-                # windDirection* sanitized on the way.
-                await async_send_settings(self.hass, client, appliance, {param: value})
+                # Air conditioner: the whole `settings` group goes out,
+                # windDirection* sanitized on the way. On an AC the flags the app
+                # switches together go with it (ac_command.AC_FLAG_COMPANIONS).
+                patch = {param: value}
+                if self._appliance_data.get("type") == APPLIANCE_AC:
+                    patch = with_flag_companions(appliance, param, value)
+                await async_send_settings(self.hass, client, appliance, patch)
+                if self._unsynced():
+                    self._written = value
             else:
-                # Cooker hood: this parameter alone (plus whatever the live schema
-                # marks mandatory, which on that command is nothing). `action` is
+                # Cooker hood and wine cooler: this parameter alone (plus whatever
+                # the live schema marks mandatory, which on both is nothing). `action` is
                 # what the command diagnostics record the intent under; the
                 # appliance type travels beside it, so the key needs no prefix.
                 await async_dispatch_patch(
@@ -1365,6 +1508,97 @@ class HonSettingsSwitch(HonBaseEntity, SwitchEntity):
             raise
         except Exception as err:
             _LOGGER.error("Settings switch: set error %s=%s: %s", param, value, err, exc_info=True)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_error",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+
+class HonAcEcoModeSwitch(HonBaseEntity, SwitchEntity):
+    """The air conditioner's Eco mode, as the hOn app drives it (see `ac_eco.py`).
+
+    Not the `eco` switch above, which writes `echoStatus` (issue #152). This one starts
+    the programme the unit runs again (`iot_<mode>` from the shadow `machMode`, the
+    climate entity's own path), with `ancillaryParameters.ecoMode` and, on, the values
+    the app writes with it. Created when one programme lists `ecoMode`; available while
+    the unit is on and its current programme lists it, so a toggle never powers the
+    unit on.
+    """
+
+    KEY = "eco_mode"
+    _attr_translation_key = "eco_mode"
+    _MODE_KEYS = ("machMode", "tempSel", "windSpeed", "windDirectionHorizontal",
+                  "windDirectionVertical")
+
+    def __init__(self, coordinator, appliance_id: str, client=None) -> None:
+        super().__init__(coordinator, appliance_id, client)
+        self._attr_unique_id = f"{appliance_id}_{self.KEY}"
+        self._attr_icon = "mdi:leaf"
+
+    @staticmethod
+    def supports(appliance) -> bool:
+        return any_program_declares_eco(appliance)
+
+    def _program(self) -> str | None:
+        if str(self._get_attr("onOffStatus")) != "1":
+            return None
+        return current_program(self._appliance, self._get_attr("machMode"))
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._program() is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        shadow = {key: self._get_attr(key) for key in self._MODE_KEYS}
+        return eco_shown(self._appliance, shadow)
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._send(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._send(False)
+
+    async def _send(self, on: bool) -> None:
+        appliance = self._appliance
+        client = self._hon_client
+        if not appliance or not client:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="appliance_or_client_unavailable",
+            )
+        try:
+            # The programme follows the unit's power and mode, which a command still
+            # awaiting its answer is about to change: chosen outside the turn, Eco undid
+            # a mode change and started again a unit being turned off (PR #162 review).
+            async with action_turn(appliance):
+                program = self._program()
+                if program is None:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="program_not_supported",
+                        translation_placeholders={"program": self.KEY},
+                    )
+                # The unit's current settings, the key beep as Home Assistant set it
+                # (issues #152 and #160), read when the start goes out, then the eco
+                # values on top. Off gives the setpoint, fan and louvres back to the
+                # programme's own values.
+                extra = eco_overrides(program_category(appliance, program), on)
+                keep = () if on else ECO_VALUE_KEYS
+                overrides = program_settings(appliance, program, extra=extra, keep=keep)
+                # `extra` and `keep`, not `overrides`: walking it here would try the
+                # values on Home Assistant's loop instead of the client's.
+                _LOGGER.debug(
+                    "Switch debug: eco mode %s -> startProgram %s extra=%s keep=%s id=%s",
+                    on, program, extra, keep, redact_id(self._appliance_id),
+                )
+                await async_send_program(self.hass, client, appliance, program, overrides)
+            await self._async_request_command_refresh()
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            _LOGGER.error("Eco mode switch: send error: %s", err, exc_info=True)
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="command_error",

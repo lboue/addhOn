@@ -213,6 +213,25 @@ class WaterHeaterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.current_operation, "off")
         self.assertEqual(entity.operation_list, ["heat_pump", "eco", "electric", "off"])
 
+    async def test_both_temperature_apis_read_the_same(self) -> None:
+        # Issue #144: Home Assistant 2026.11 reads the `native_*` names and, where the
+        # class itself provides both, uses them without a deprecation warning
+        # (`migrate_deprecated_entity_members`); the releases before it read the others.
+        entity = (await _build(experimental=True))[0]
+        self.assertEqual(entity.native_current_temperature, 33.0)
+        self.assertEqual(entity.native_target_temperature, 40.0)
+        self.assertEqual(entity.native_current_temperature, entity.current_temperature)
+        self.assertEqual(entity.native_target_temperature, entity.target_temperature)
+        self.assertEqual(entity._attr_native_temperature_unit, entity._attr_temperature_unit)
+        members = vars(platform.HonHeatPumpWaterHeater)
+        for old, native in (
+            ("_attr_temperature_unit", "_attr_native_temperature_unit"),
+            ("current_temperature", "native_current_temperature"),
+            ("target_temperature", "native_target_temperature"),
+        ):
+            self.assertIn(old, members)
+            self.assertIn(native, members)
+
     async def test_mode_change_while_off_is_refused_and_nothing_is_sent(self) -> None:
         entity = (await _build(experimental=True))[0]
         with self.assertRaises(HomeAssistantError) as ctx:
@@ -392,6 +411,47 @@ class WaterHeaterTest(unittest.IsolatedAsyncioTestCase):
         entity = (await _build(experimental=True, appliance=appliance))[0]
         self.assertFalse(entity.supported_features & feature.OPERATION_MODE)
         self.assertTrue(entity.supported_features & feature.TARGET_TEMPERATURE)
+
+
+class FahrenheitPanelTest(unittest.IsolatedAsyncioTestCase):
+    """`tempUnit` 1 on M7/M8/M17/M18: app 2.33.5 sends `tempSel` in °F there.
+
+    No dump has it, so the refusal guards against a hypothesis: 60 meant as °C must
+    not reach an appliance that may expect 95-167.
+    """
+
+    async def _entity(self, series, **overrides):
+        appliance = _appliance()
+        appliance.model_attributes = {} if series is None else {"series": series}
+        rig = await _rig(appliance=appliance, onOffStatus=1, **overrides)
+        return rig.added[0]
+
+    async def test_a_temperature_is_refused_and_nothing_is_sent(self) -> None:
+        for series in ("m7", "M8", "m17", "m18"):
+            for unit in (1, "1", 1.0):
+                with self.subTest(series=series, unit=unit):
+                    entity = await self._entity(series, tempUnit=unit)
+                    with self.assertRaises(HomeAssistantError) as ctx:
+                        await entity.async_set_temperature(temperature=60)
+                    self.assertEqual(ctx.exception.translation_key, "hpwh_fahrenheit_unit")
+                    self.assertEqual(SENT, [])
+
+    async def test_power_and_mode_still_go_out(self) -> None:
+        entity = await self._entity("m8", tempUnit=1)
+        await entity.async_turn_off()
+        await entity.async_turn_on()
+        await entity.async_set_operation_mode("electric")
+        self.assertEqual(len(SENT), 3)
+
+    async def test_celsius_an_absent_unit_and_other_series_are_unchanged(self) -> None:
+        for series, overrides in (
+            ("m8", {"tempUnit": 0}), ("m8", {"tempUnit": "0"}), ("m8", {}),
+            ("m17", {}), ("x9", {"tempUnit": 1}), (None, {"tempUnit": 1}),
+        ):
+            with self.subTest(series=series, overrides=overrides):
+                entity = await self._entity(series, **overrides)
+                await entity.async_set_temperature(temperature=60)
+                self.assertEqual(SENT[0].values["tempSel"], "60")
 
 
 class BoostSwitchTest(unittest.IsolatedAsyncioTestCase):
